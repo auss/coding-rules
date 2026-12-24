@@ -1,0 +1,3 @@
+# Workers by default; only tiny changes are done alone
+
+ADR 0005 left "bigger than a small change" to the orchestrator's judgment. In one case an orchestrator called a large change with a schema migration "medium-sized" and wrote it alone, with only a review. So the default flips: every change is done by workers, and the orchestrator coordinates, integrates, and verifies. It may work alone only on a tiny change: about 20 lines of code in one or two files, touching no schema migration, concurrency, security-sensitive code, or public interface. When in doubt, it is not tiny. The cost is more worker quota per task; the role table spreads it across subscriptions, and the launch plan, which the owner approves, shows each worker's quota and marks any below the floor.

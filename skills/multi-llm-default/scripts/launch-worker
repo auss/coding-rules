@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Run one planned worker in its CLI's non-interactive mode and print its report.
+
+Usage: launch-worker --route R --model M [--effort E] --role ROLE --brief FILE [--cwd DIR] [--out DIR] [--timeout SEC]
+                     [--account NAME] [--settings PATH]
+
+Stdin is closed, so a CLI that wants an answer fails instead of waiting. Reviewers and scouts keep the
+CLI's permission checks (Codex's read-only sandbox, or plan mode); implementers and test writers get
+permissions for their workspace up front. Trust and hook decisions belong to the owner and are never
+passed as flags here.
+--account starts the worker on that T3 provider instance's login (its CODEX_HOME or CLAUDE_CONFIG_DIR folder).
+It is refused, and nothing starts, when the account is unknown, belongs to another provider, has no folder,
+or is not signed in; the main login is never a fallback. The claude route drops the variables that would
+override the login.
+For agy the login is the one that T3 stores for that instance; without a usable one the account is refused.
+The worker runs with HOME set to a private folder of links to the real home folder, with a copy of that login
+(see agy_home.py). The copy is removed when the worker ends, also after an error, a timeout, Ctrl-C or
+SIGTERM, which stop everything the worker started. Every start removes the copies that killed runs left.
+Files the worker made directly in its HOME stay there, and the last lines name the folder. It follows the
+owner's agy settings, permissions included, as agy does in the terminal; agy does not write to that file. With
+toolPermission always-proceed in it, plan mode does not keep a reviewer or scout from writing files. Without
+--account, agy runs on the terminal's own login.
+Exit code: the worker's own, 1 when it ended well but without a report, 124 on timeout, 2 on a usage
+error, 4 when --account is refused (an infrastructure failure: plan the next candidate), 128 plus the
+signal's number when a signal stopped an agy worker on an account.
+"""
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import accounts
+import agy_home
+
+READ_ONLY_ROLES = ("reviewer", "scout")
+
+
+def command(route, model, effort, read_only, brief, cwd, report, settings=None):
+    """The argv that runs this worker, and whether the CLI writes the report file itself.
+
+    Read-only roles keep the CLI's permission checks: Codex's read-only sandbox, or the CLI's plan mode.
+    Implementers get permissions granted up front for their workspace; approving the launch plan grants them.
+    `settings` is the owner's agy settings file, for a worker whose private home folder does not have it.
+    """
+    if route == "codex":
+        argv = ["codex", "exec", "-m", model, "-s", "read-only" if read_only else "workspace-write",
+                "-C", str(cwd), "--skip-git-repo-check", "-o", str(report)]
+        if effort:
+            argv += ["-c", f'model_reasoning_effort="{effort}"']
+        return argv + [brief], True
+    if route == "claude":
+        argv = ["claude", "-p", "--model", model]
+        argv += ["--permission-mode", "plan"] if read_only else ["--dangerously-skip-permissions"]
+        if effort:
+            argv += ["--effort", effort]
+        return argv + [brief], False
+    if route == "opencode":
+        argv = ["opencode", "run", "-m", f"{model}#{effort}" if effort else model]
+        argv += ["--agent", "plan"] if read_only else ["--auto"]
+        return argv + [brief], False
+    if route == "agy":
+        argv = ["agy", "--model", f"{model}-{effort}" if effort else model]
+        argv += ["--mode", "plan"] if read_only else ["--dangerously-skip-permissions"]
+        argv += ["--settings", str(settings)] if settings else []
+        return argv + [f"-p={brief}"], False  # as its own argument, the brief could be read as a flag
+    if route == "cursor-agent":
+        argv = ["cursor-agent", "-p", "--model", model, "--output-format", "text", "--workspace", str(cwd)]
+        argv += ["--mode", "plan"] if read_only else ["--force"]
+        return argv + [brief], False
+    return None, False
+
+
+SIGN_IN_CHECKS = {"codex": ["codex", "login", "status"], "claude": ["claude", "auth", "status"]}
+
+
+def home_override(account):
+    """(variable, folder) the worker must run with: an extra account's own, or the main one the ambient variable names.
+
+    None keeps the variable unset, as for a main Claude login, which Claude stores elsewhere when it is set.
+    """
+    var = accounts.HOME_VARS.get(account.provider)
+    if var and (not account.main or os.environ.get(var)):
+        return var, account.home
+    return None
+
+
+def signed_in(account):
+    """Run the CLI's sign-in check in a clean environment, on the same folder the worker will use."""
+    argv = SIGN_IN_CHECKS.get(account.provider)
+    if argv is None:
+        return True
+    env = {k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "USER", "LOGNAME") if k in os.environ}
+    override = home_override(account)
+    if override:
+        env[override[0]] = override[1]
+    try:
+        done = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def resolve_account(name, route, settings):
+    """Return (account, None), or (None, reason) when the account cannot start a worker."""
+    found, _ = accounts.load_accounts(settings)
+    if found is None:
+        return None, f"T3 settings not found at {settings}"
+    account = next((a for a in found if a.name == name), None)
+    if account is None:
+        return None, "no enabled provider instance has that name"
+    if accounts.ROUTE_PROVIDERS.get(route) != account.provider:
+        return None, f"it is a {account.provider} account, not a {route} one"
+    if account.refused:
+        return None, account.refused
+    if not Path(account.home).is_dir():
+        return None, f"its folder {account.home} does not exist"
+    if not signed_in(account):
+        return None, "it is not signed in"
+    return account, None
+
+
+def worker_env(route, account):
+    """The environment for an account's worker, or None to inherit as is."""
+    if account is None:
+        return None
+    env = dict(os.environ)
+    override = home_override(account)
+    if override:
+        env[override[0]] = override[1]
+    if route == "claude":
+        for var in accounts.CLAUDE_SHED:
+            env.pop(var, None)
+    return env
+
+
+def refuse(name, reason):
+    print(f"launch-worker: account {name} refused: {reason}; "
+          "this is an infrastructure failure, plan the next candidate", file=sys.stderr)
+    return 4
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--route", required=True, help="codex, claude, opencode, agy or cursor-agent")
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--effort")
+    ap.add_argument("--role", required=True)
+    ap.add_argument("--brief", required=True, help="file with the worker's brief")
+    ap.add_argument("--cwd", default=".", help="the worker's workspace")
+    ap.add_argument("--out", help="directory for report.md and log.txt (default: a new temporary directory)")
+    ap.add_argument("--timeout", type=float, default=1800)
+    ap.add_argument("--account", help="T3 provider instance whose login runs the worker")
+    ap.add_argument("--settings", default=str(accounts.DEFAULT_SETTINGS), help="T3 settings file")
+    args = ap.parse_args()
+
+    cwd = Path(args.cwd).resolve()
+    out = Path(args.out).resolve() if args.out else Path(tempfile.mkdtemp(prefix="worker-"))
+    out.mkdir(parents=True, exist_ok=True)
+    report, log = out / "report.md", out / "log.txt"
+    argv, writes_report = command(args.route, args.model, args.effort, args.role in READ_ONLY_ROLES,
+                                  Path(args.brief).read_text(), cwd, report,
+                                  agy_home.owner_settings() if args.account else None)
+    if argv is None:
+        print(f"launch-worker: unknown route {args.route}", file=sys.stderr)
+        return 2
+    account = None
+    if args.account:
+        account, reason = resolve_account(args.account, args.route, args.settings)
+        if account is None:
+            return refuse(args.account, reason)
+
+    agy_home.remove_leftovers()
+    with open(log, "w") as log_file:
+        stdout = log_file if writes_report else open(report, "w")
+        try:
+            if account and account.provider == "agy":
+                code = agy_home.run(account.home, argv, args.timeout, cwd=cwd, stdout=stdout, stderr=log_file)
+            else:
+                done = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=log_file,
+                                      timeout=args.timeout, env=worker_env(args.route, account))
+                code = done.returncode
+        except agy_home.NoHome as exc:
+            return refuse(args.account, exc)
+        except subprocess.TimeoutExpired:
+            code = 124
+        except FileNotFoundError:
+            print(f"launch-worker: {argv[0]} is not installed", file=sys.stderr)
+            return 2
+        finally:
+            if stdout is not log_file:
+                stdout.close()
+
+    if code == 124:
+        print(f"launch-worker: {args.route} {args.model} timed out after {args.timeout:g}s; log: {log}", file=sys.stderr)
+        return code
+    text = report.read_text().strip() if report.exists() else ""
+    if text:
+        print(text)
+    if code == 0 and not text:
+        print(f"launch-worker: {args.route} {args.model} ended without a report; log: {log}", file=sys.stderr)
+        return 1
+    if code != 0:
+        print(f"launch-worker: {args.route} {args.model} failed with exit {code}; log: {log}", file=sys.stderr)
+    else:
+        print(f"launch-worker: report: {report}; log: {log}", file=sys.stderr)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

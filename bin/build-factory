@@ -1,0 +1,746 @@
+#!/usr/bin/env python3
+"""Validate the factory and generate its role table and skill."""
+import argparse
+import difflib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+GATE = "uv run --no-project --python 3.9 --with-requirements requirements-dev.txt python -m unittest discover -s tests"
+BUILD = "uv run --no-project --python 3.9 --with-requirements requirements-dev.txt python bin/build-factory"
+# The sentence that marks a generated file; {} is its source inside factory/.
+MARKER = "By bin/build-factory from {}. Never edit this file by hand: edit factory/ and run bin/build-factory."
+GENERATED = MARKER.format("factory/")
+EXT = "x-coding-rules"
+FACTORY = "factory.yaml"
+# The keys of these maps are names of models, harnesses and providers, which may start with "x-".
+NAME_MAPS = ((EXT, "limits", "effortCaps"), (EXT, "harnesses"), (EXT, "providers"))
+
+try:
+    import yaml
+    from jsonschema import Draft202012Validator
+except ImportError:
+    print(f"PyYAML and jsonschema are required. Run the gate: {GATE}", file=sys.stderr)
+    sys.exit(2)
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "skills/multi-llm-default/scripts"))
+from override import EFFORTS, cap_for
+from tier import DECISIONS, TIERS, check_rules
+
+
+class MappingLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge" or key_node.value == "<<":
+                raise ValueError(f"{key_node.start_mark}: YAML merge keys are forbidden")
+            key = self.construct_object(key_node)
+            if not isinstance(key, str):
+                raise ValueError(f"{key_node.start_mark}: YAML mapping keys must be strings")
+            if key in seen:
+                raise ValueError(f"{key_node.start_mark}: duplicate YAML key {key!r}")
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
+def path_label(parts):
+    label = ""
+    for part in parts:
+        if isinstance(part, int):
+            label += f"[{part}]"
+        else:
+            label += f".{part}" if label else part
+    return label
+
+
+def walk_data(value, path=(), parents=None):
+    if parents is None:
+        parents = set()
+    if isinstance(value, (dict, list)):
+        if id(value) in parents:
+            raise ValueError(f"{path_label(path)}: recursive YAML alias")
+        parents.add(id(value))
+        items = value.items() if isinstance(value, dict) else enumerate(value)
+        for key, child in items:
+            yield from walk_data(child, (*path, key), parents)
+        parents.remove(id(value))
+    elif not (value is None or isinstance(value, (str, bool, int))
+              or isinstance(value, float) and math.isfinite(value)):
+        raise ValueError(f"{path_label(path)}: expected a JSON-compatible YAML value")
+    yield path, value
+
+
+def schema_files():
+    directory = ROOT / "schemas/open-factory-spec"
+    # Embed the local documents with their file URIs so relative refs resolve within the bundle.
+    docs = {path.name: {"$id": path.as_uri(), **json.loads(path.read_text(encoding="utf-8"))}
+            for path in directory.glob("*.schema.json")}
+    bundle = {"$id": directory.as_uri() + "/", "$defs": docs}
+    extension = json.loads((directory.parent / "x-coding-rules.schema.json").read_text(encoding="utf-8"))
+    return bundle, extension
+
+
+def extension_allowed(path, kind):
+    if path == (EXT,):
+        return True
+    if kind == "factory":
+        return path == ("blueprint", EXT) or (
+            len(path) == 4 and path[:2] == ("blueprint", "stages") and path[-1] == EXT
+        )
+    return path == ("harness", EXT) or (
+        len(path) == 4 and path[:2] == (EXT, "alternatives")
+        and isinstance(path[2], int) and path[3] == EXT
+    )
+
+
+class Factory:
+    def __init__(self, root):
+        self.root = root
+        self.errors = []
+        self.bundle, self.extension = schema_files()
+        self.stage_files = set()  # names in stages/ that no prompt names yet
+        self.bodies = {}
+        self.skill_output = None
+        self.prompts = {}  # stage name: (its prompt file, the file's text)
+        self.sources = {}
+        self.providers = {}
+
+    def problem(self, file, message, where=""):
+        prefix = f"{file}: {where}: " if where else f"{file}: "
+        self.errors.append(prefix + " ".join(str(message).splitlines()))
+
+    def unsupported(self, file, where=""):
+        self.problem(file, "not supported yet", where)
+
+    def check_path(self, file, kind):
+        try:
+            mode = (self.root / file).lstat().st_mode
+        except FileNotFoundError:
+            self.problem(file, f"missing {kind}")
+        except OSError as error:
+            self.problem(file, error.strerror)
+        else:
+            if stat.S_ISLNK(mode):
+                self.problem(file, "symlink not supported yet")
+            elif (stat.S_ISDIR(mode) if kind == "directory" else stat.S_ISREG(mode)):
+                return True
+            else:
+                self.problem(file, f"expected a {kind}; other file types not supported yet")
+        return False
+
+    def entries(self, directory):
+        try:
+            for path in sorted((self.root / directory).iterdir()):
+                file = path.relative_to(self.root).as_posix()
+                if path.is_symlink():
+                    self.problem(file, "symlink not supported yet")
+                elif directory != "." or path.name != ".DS_Store":
+                    yield path, file
+        except OSError as error:
+            self.problem(directory, error.strerror)
+
+    def read(self, file, kind):
+        try:
+            source = (self.root / file).read_text(encoding="utf-8")
+            if kind == "worker":
+                opening, _, rest = source.partition("\n")
+                if opening != "---":
+                    raise ValueError("missing opening frontmatter fence")
+                lines = rest.split("\n")
+                if "---" not in lines:
+                    raise ValueError("missing closing frontmatter fence")
+                closing = lines.index("---")
+                source = "\n".join(lines[:closing])
+                body = "\n".join(lines[closing + 1:])
+            try:
+                data = yaml.load(source, Loader=MappingLoader)
+            except (AttributeError, IndexError, KeyError) as error:
+                # Malformed explicit YAML tags can raise these in PyYAML constructors.
+                raise ValueError(f"invalid YAML: {error}") from error
+            if kind == "worker" and data is None and not any(
+                line.strip() and not line.lstrip().startswith("#") for line in source.splitlines()
+            ):
+                data = {}
+            if not isinstance(data, dict):
+                raise ValueError("expected one YAML mapping")
+            if kind == "worker":
+                self.bodies[file] = body
+            for path, _ in walk_data(data):
+                if path and isinstance(path[-1], str) and path[-1].startswith("x-") and path[:-1] not in NAME_MAPS:
+                    if path[-1] != EXT or not extension_allowed(path, kind):
+                        self.problem(file, "extension key is not allowed here", path_label(path))
+            return data
+        except UnicodeError:
+            self.problem(file, "expected UTF-8 text")
+        except OSError as error:
+            self.problem(file, error.strerror)
+        except (yaml.YAMLError, ValueError, TypeError, OverflowError, RecursionError) as error:
+            self.problem(file, str(error) or "invalid YAML")
+
+    def validate(self, file, kind):
+        before = len(self.errors)
+        data = self.read(file, kind)
+        if data is None:
+            return None
+
+        schema = f"{kind}.schema.json"
+        public = self.bundle["$defs"][schema]
+        if kind == "factory":
+            allowed = {
+                "schemaVersion", "name", "description", "codeForges", "repositories", "workerDefaults", "blueprint",
+            }
+            self.check_blueprint_features(file, data.get("blueprint"))
+            defaults = data.get("workerDefaults")
+            if isinstance(defaults, dict):
+                for key in defaults:
+                    self.unsupported(file, f"workerDefaults.{key}")
+        else:
+            allowed = {"description", "workerRole", "harness"}
+            harness = data.get("harness")
+            if isinstance(harness, dict) and "auth" in harness:
+                self.unsupported(file, "harness.auth")
+        for key in sorted(data.keys() & (public["properties"].keys() - allowed)):
+            self.unsupported(file, key)
+
+        validators = (
+            Draft202012Validator({**self.bundle, "$ref": schema}),
+            Draft202012Validator({**self.extension, "$ref": f"#/$defs/{kind}"}),
+        )
+        try:
+            for validator in validators:
+                for error in validator.iter_errors(data):
+                    self.problem(file, error.message, path_label(error.absolute_path))
+        except RecursionError:
+            self.problem(file, "YAML nesting is too deep")
+        if len(self.errors) == before:
+            return data
+
+    def check_blueprint_features(self, file, blueprint):
+        if not isinstance(blueprint, dict):
+            return
+        import_keys = {"extends", "params", "staffing", "workers", "gateOverrides"}
+        for key in sorted(blueprint.keys() & import_keys):
+            self.unsupported(file, f"blueprint.{key}")
+        stages = blueprint.get("stages")
+        if not isinstance(stages, dict):
+            return
+        for name, stage in stages.items():
+            if not isinstance(stage, dict):
+                continue
+            where = f"blueprint.stages.{name}"
+            unsupported = import_keys | {"start", "stages", "inputs", "displayName"}
+            for key in sorted(stage.keys() & unsupported):
+                self.unsupported(file, f"{where}.{key}")
+            gates = stage.get("gates")
+            if isinstance(gates, dict):
+                for gate, data in gates.items():
+                    if isinstance(data, dict) and isinstance(data.get("prompt"), dict):
+                        self.unsupported(file, f"{where}.gates.{gate}.prompt")
+
+    def read_tree(self):
+        if not self.check_path(".", "directory"):
+            return None, {}
+        workers = {}
+        factory = None
+        found = set()
+        for _, file in self.entries("."):
+            found.add(file)
+            if file == FACTORY:
+                if self.check_path(file, "file"):
+                    factory = self.validate(file, "factory")
+            elif file == "workers":
+                if self.check_path(file, "directory"):
+                    self.read_workers(workers)
+            elif file == "stages":
+                if self.check_path(file, "directory"):
+                    self.read_stages()
+            else:
+                self.unsupported(file)
+        if FACTORY not in found and not (self.root / FACTORY).is_symlink():
+            self.problem(FACTORY, "missing file")
+        return factory, workers
+
+    def read_workers(self, workers):
+        for path, directory in self.entries("workers"):
+            if path.name.startswith("@") or not path.is_dir():
+                self.unsupported(directory)
+                continue
+            worker = f"{directory}/worker.md"
+            found = False
+            for _, file in self.entries(directory):
+                if file == worker:
+                    found = True
+                    if self.check_path(file, "file"):
+                        data = self.validate(file, "worker")
+                        if data is not None:
+                            workers[path.name] = data
+                else:
+                    self.unsupported(file)
+            if not found and not (self.root / worker).is_symlink():
+                self.problem(worker, "missing file")
+
+    def read_stages(self):
+        try:
+            self.stage_files = {path.name for path in (self.root / "stages").iterdir()} - {".DS_Store"}
+        except OSError as error:
+            self.problem("stages", error.strerror)
+
+    def check_repositories(self, factory):
+        forges = factory.get("codeForges", [])
+        seen = set()
+        for index, repo in enumerate(factory["repositories"]):
+            where = f"repositories[{index}]"
+            forge = repo.get("codeForge")
+            if forge is None and len(forges) > 1:
+                self.problem(FACTORY, "codeForge is required with multiple codeForges", where)
+            elif forge is not None and forge not in forges:
+                self.problem(FACTORY, f"codeForge {forge!r} is not in codeForges", where)
+            identity = (forge or (forges[0] if len(forges) == 1 else None), repo["owner"], repo["name"])
+            if identity in seen:
+                self.problem(FACTORY, "duplicate repository", where)
+            seen.add(identity)
+
+    def check_blueprint(self, blueprint, workers, foremen):
+        if blueprint["worker"] not in foremen:
+            self.problem(FACTORY, "must name the foreman worker", "blueprint.worker")
+        stages = blueprint["stages"]
+        edges = {"start": targets(blueprint["start"]["to"])}
+        for name, stage in stages.items():
+            where = f"blueprint.stages.{name}"
+            if stage["worker"] not in workers:
+                self.problem(FACTORY, f"unknown worker {stage['worker']!r}", f"{where}.worker")
+            edges[name] = targets(stage["to"])
+
+        for name, destinations in edges.items():
+            where = "blueprint.start.to" if name == "start" else f"blueprint.stages.{name}.to"
+            for target in destinations:
+                if target not in stages and (target != "end" or name == "start"):
+                    self.problem(FACTORY, f"invalid transition target {target!r}", where)
+
+        reached = set()
+        pending = [target for target in edges["start"] if target in stages]
+        while pending:
+            target = pending.pop()
+            if target not in reached:
+                reached.add(target)
+                if target in stages:
+                    pending.extend(edges[target])
+        if "end" not in reached:
+            self.problem(FACTORY, "end is not reachable from start", "blueprint")
+        for name in sorted(stages.keys() - reached):
+            self.problem(FACTORY, "stage is not reachable from start", f"blueprint.stages.{name}")
+
+        rule_stages = [name for name, stage in stages.items() if EXT in stage]
+        if len(rule_stages) != 1:
+            message = "exactly one stage must declare rules"
+            if rule_stages:
+                message += f"; found rules on {', '.join(map(repr, rule_stages))}"
+            self.problem(FACTORY, message, "blueprint.stages")
+            return {}
+        name = rule_stages[0]
+        where = f"blueprint.stages.{name}.{EXT}.rules"
+        if name not in edges["start"]:
+            self.problem(FACTORY, "rules must be on a stage targeted by start", where)
+        rules = stages[name][EXT]["rules"]
+        table = {}
+        for key, section, allowed in (
+            ("tier", "tierRules", TIERS), ("review", "reviewRules", DECISIONS), ("tests", "testRules", DECISIONS),
+        ):
+            table[section] = rules[key]
+            try:
+                check_rules(rules[key], section, key, allowed)
+            except ValueError as error:
+                self.problem(FACTORY, error, f"{where}.{key}")
+        for rule in rules["tier"]:
+            if isinstance(rule, dict) and rule.get("tier") in TIERS and rule["tier"] != "tiny":
+                worker = rule["tier"]
+                if workers.get(worker, {}).get("workerRole") != "implement":
+                    self.problem(FACTORY, f"{worker!r} must name an implement worker", f"{where}.tier")
+        return table
+
+    def read_prompts(self, stages):
+        """Read the prompt file of each stage that has one, then report the files in stages/ that none names."""
+        for name, stage in stages.items():
+            prompt = stage.get("prompt")
+            if isinstance(prompt, dict):
+                text = self.read_prompt(name, prompt["file"])
+                if text is not None:
+                    self.prompts[name] = (prompt["file"], text)
+        for name in sorted(self.stage_files):
+            file = f"stages/{name}"
+            if self.check_path(file, "file"):
+                self.problem(file, "not used by any stage")
+
+    def read_prompt(self, stage, file):
+        """A stage's prompt file as text with LF line ends, or None after reporting what is wrong with it."""
+        folder, _, name = file.rpartition("/")
+        where = f"blueprint.stages.{stage}.prompt"
+        if folder != "stages" or not name.endswith(".md") or not name.isprintable():
+            self.problem(FACTORY, f"prompt file must be stages/<name>.md, not {file!r}", where)
+            return None
+        self.stage_files.discard(name)
+        if not self.check_path(file, "file"):
+            return None
+        try:
+            text = (self.root / file).read_bytes().decode("utf-8")
+        except UnicodeError:
+            self.problem(file, "expected UTF-8 text")
+            return None
+        except OSError as error:
+            self.problem(file, error.strerror)
+            return None
+        text = text.replace("\r\n", "\n")
+        if not text.strip():
+            self.problem(file, "blank prompt file")
+            return None
+        return text
+
+    def rewrite_links(self, source, text, destination):
+        source_dir = (self.root / source).absolute().parent
+
+        def rewrite(match):
+            if match["code"]:
+                return match[0]
+            target = match["angle"] or match["bare"]
+            if re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*:|[#/]", target):
+                return match[0]
+            path, fragment, anchor = target.partition("#")
+            target_path = source_dir / path
+            try:
+                if target_path.exists():
+                    relative = os.path.relpath(target_path, destination.parent)
+                    return match[0].replace(target, relative + fragment + anchor, 1)
+            except (OSError, ValueError):
+                pass
+            self.problem(source, f"link target {target!r} does not exist")
+            return match[0]
+
+        lines = []
+        fence = ""
+        for line in text.split("\n"):
+            marker = re.match(r"\s*(`{3,}|~{3,})(.*)", line)
+            if fence:
+                if marker and marker[1].startswith(fence) and not marker[2].strip():
+                    fence = ""
+            elif marker and (marker[1][0] == "~" or "`" not in marker[2]):
+                fence = marker[1]
+            else:
+                line = LINKS.sub(rewrite, line)
+            lines.append(line)
+        return "\n".join(lines)
+
+    def render_skill(self, blueprint):
+        skill = blueprint[EXT]["skill"]
+        name = skill["name"]
+        description = skill["description"]
+        description_line = f"description: {description}"
+        try:
+            valid_description = yaml.safe_load(description_line) == {"description": description}
+        except (yaml.YAMLError, ValueError, OverflowError, RecursionError):
+            valid_description = False
+        if not valid_description:
+            self.problem(FACTORY, "description must round-trip as plain YAML", f"blueprint.{EXT}.skill")
+            return
+        output = f"skills/{name}/SKILL.md"
+        destination = self.root.absolute().parent / output
+        foreman = blueprint["worker"]
+        source = f"workers/{foreman}/worker.md"
+        body = self.rewrite_links(source, self.bodies[source], destination).strip("\n")
+        name_value = name if yaml.compose(name).tag == "tag:yaml.org,2002:str" else f"'{name}'"
+        blocks = [
+            f"---\nname: {name_value}\n{description_line}\n---",
+            f"<!-- {GENERATED} -->",
+            body,
+            "## Stages",
+            render_edges(blueprint["start"]["to"], "Start with", "."),
+        ]
+        for stage_name, stage in blueprint["stages"].items():
+            blocks.append(f"## Stage: {stage_name}")
+            if stage.get("description"):
+                blocks.append(stage["description"])
+            worker = stage["worker"]
+            if stage_name == "review" and stage_name in self.prompts:
+                blocks.extend([
+                    f"Run by: a worker, role {worker}",
+                    "`review-change` writes the brief, from [references/review.md](references/review.md).",
+                ])
+            else:
+                if stage_name in self.prompts:
+                    source, text = self.prompts[stage_name]
+                    text = self.rewrite_links(source, text, destination)
+                else:
+                    text = stage["prompt"]
+                text = text.strip("\n")
+                if worker == foreman:
+                    blocks.extend(["Run by: you", text])
+                else:
+                    quote = "\n".join(f"> {line}" if line else ">" for line in text.split("\n"))
+                    blocks.extend([f"Run by: a worker, role {worker}", f"Put this in the brief:\n{quote}"])
+            if "outputs" in stage:
+                blocks.append(f"Result: {stage['outputs']}")
+            for gate, data in stage.get("gates", {}).items():
+                when = data.get("when", "always")
+                blocks.append(
+                    f"**Gate `{gate}`** opens when: {when}\n"
+                    f"- Do: {data['prompt']}\n- Answers: {data['outputs']}"
+                )
+            blocks.append(render_edges(stage["to"], "Next"))
+        text = "\n".join(line.rstrip() for line in "\n\n".join(blocks).split("\n"))
+        self.skill_output = (output, text + "\n")
+
+    def check_quota_name(self, name, file, where, used=True):
+        """Check source coverage and require a sign-in command for used quota-axi providers."""
+        provider = self.providers.get(name, {})
+        if not (name in self.sources["quota-axi"] or provider.get("t3", name) in self.sources["t3"]
+                or provider.get("noSource")):
+            self.problem(file, f"no quota source knows {name!r}: add it to quotaSources or mark it noSource", where)
+        if used and name in self.sources["quota-axi"] and not provider.get("signIn"):
+            self.problem(file, f"provider {name!r} needs signIn", where)
+
+    def check_providers(self):
+        for name, provider in self.providers.items():
+            where = f"{EXT}.providers.{name}"
+            self.check_quota_name(name, FACTORY, where, used=False)
+            if "t3" in provider and provider["t3"] not in self.sources["t3"]:
+                self.problem(FACTORY, f"{provider['t3']!r} is not in quotaSources.t3", f"{where}.t3")
+            seen = set()
+            for limit in provider.get("limits", []):
+                for limit_name in limit["names"]:
+                    if limit_name in seen:
+                        self.problem(FACTORY, f"limit {limit_name!r} is listed twice", f"{where}.limits")
+                    seen.add(limit_name)
+
+    def add_route(self, routes, family, route, file, where):
+        previous = routes.setdefault(family, route)
+        if previous != route:
+            self.problem(file, f"family {family!r} has two harnesses: {previous!r} and {route!r}", where)
+
+    def candidate(self, data, harnesses, limits, routes, owner, file, where):
+        harness = data["type"]
+        override = data.get(EXT, {})
+        route = override.get("route", harness)
+        if harness not in harnesses:
+            self.problem(file, f"unknown harness type {harness!r}", f"{where}.type")
+        if "route" in override and route not in harnesses:
+            self.problem(file, f"unknown harness route {route!r}", f"{where}.{EXT}.route")
+        if harness not in harnesses:
+            return {}
+        inherited = harnesses[harness]
+        result = {"model": data["model"]}
+        if "reasoningLevel" in data:
+            result["effort"] = data["reasoningLevel"]
+        for field in ("family", "quota"):
+            if field in override or field in inherited:
+                result[field] = override.get(field, inherited.get(field))
+        if override.get("testsFirst"):
+            result["testsFirst"] = True
+        family = result["family"]
+        if "quota" in override:
+            self.check_quota_name(result["quota"], file, f"{where}.{EXT}.quota")
+        if route in harnesses:
+            self.add_route(routes, family, route, file, where)
+        if not owner and family in limits["excludeFamilies"]:
+            self.problem(file, f"family {family!r} is excluded by excludeFamilies", where)
+        if "reasoningLevel" in data:
+            effort = data["reasoningLevel"]
+            cap = cap_for(data["model"], limits["effortCaps"])
+            if not owner and cap is not None and EFFORTS.index(effort) > EFFORTS.index(cap):
+                self.problem(file, f"reasoningLevel {effort!r} exceeds cap {cap!r} for {data['model']!r}", where)
+        return result
+
+    def build(self):
+        factory, workers = self.read_tree()
+        complete = not self.errors
+        foremen = [name for name, worker in workers.items() if worker.get("workerRole") == "foreman"]
+        if complete and len(foremen) != 1:
+            self.problem("workers", "expected exactly one workerRole: foreman")
+        if complete and len(workers) <= len(foremen):
+            self.problem("workers", "expected at least one non-foreman worker")
+        for name, worker in workers.items():
+            file = f"workers/{name}/worker.md"
+            body = self.bodies[file]
+            if name in foremen and not body.strip():
+                self.problem(file, "blank worker body")
+            elif name not in foremen and body.strip():
+                self.unsupported(file, "worker body")
+            owner = worker.get(EXT, {}).get("startedBy") == "owner"
+            if owner != (name in foremen):
+                self.problem(file, "only the foreman must have startedBy: owner")
+        if factory is None:
+            return None
+        self.check_repositories(factory)
+        rules = self.check_blueprint(factory["blueprint"], workers, foremen)
+        self.read_prompts(factory["blueprint"]["stages"])
+        limits = factory[EXT]["limits"]
+        harnesses = factory[EXT]["harnesses"]
+        self.sources = factory[EXT]["quotaSources"]
+        self.providers = factory[EXT]["providers"]
+        self.check_providers()
+        if not isinstance(limits["maxWorkers"], int):  # JSON Schema takes 1.0 for an integer
+            self.problem(FACTORY, "expected a whole number without a decimal point", f"{EXT}.limits.maxWorkers")
+        routes = {}
+        roles = {}
+        for harness, entry in harnesses.items():
+            self.add_route(routes, entry["family"], harness, FACTORY, f"{EXT}.harnesses.{harness}")
+            self.check_quota_name(entry["quota"], FACTORY, f"{EXT}.harnesses.{harness}.quota")
+        for name, worker in workers.items():
+            file = f"workers/{name}/worker.md"
+            extension = worker.get(EXT, {})
+            candidates = [("harness", worker["harness"])]
+            candidates.extend((f"{EXT}.alternatives[{index}]", alternative)
+                              for index, alternative in enumerate(extension.get("alternatives", [])))
+            entries = [self.candidate(data, harnesses, limits, routes, name in foremen, file, where)
+                       for where, data in candidates]
+            if extension.get("startedBy") != "owner":
+                roles[name] = entries
+        if not self.errors:
+            self.render_skill(factory["blueprint"])
+        return {"generated": GENERATED, "limits": limits, "quotaSources": self.sources, "providers": self.providers,
+                "routes": routes, **rules, "roles": roles}
+
+
+LINKS = re.compile(
+    r"(?P<code>(?P<ticks>(?<!`)`+(?!`)).*?(?<!`)(?P=ticks)(?!`))"
+    r"|(?<!\\)\]\(\s*(?:<(?P<angle>[^>\n]+)>|(?P<bare>(?:[^\s()]+|\([^()]*\))+))(?=[\s)])"
+)
+
+
+def render_edges(to, label, suffix=""):
+    def target(name):
+        return f"`{name}`" + (" (finished)" if name == "end" else "")
+
+    if isinstance(to, str):
+        separator = " " if suffix else ": "
+        return f"{label}{separator}{target(to)}{suffix}"
+    lines = [f"- {target(edge['stage'])}: {edge['when']}" for edge in to]
+    return "\n".join([f"{label}:", *lines])
+
+
+def targets(to):
+    return [to] if isinstance(to, str) else [edge["stage"] for edge in to]
+
+
+def format_roles(value, depth=0, expand=False):
+    if not isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    mapping = isinstance(value, dict)
+    children = value.values() if mapping else value
+    if not value or (depth >= 2 and not expand and all(not isinstance(child, (dict, list)) for child in children)):
+        return json.dumps(value, ensure_ascii=False)
+    if mapping:
+        lines = [
+            json.dumps(key, ensure_ascii=False) + ": "
+            + format_roles(child, depth + 1, expand=(depth, key) == (1, "effortCaps"))
+            for key, child in value.items()
+        ]
+    else:
+        lines = [format_roles(child, depth + 1) for child in value]
+    opening, closing = "{}" if mapping else "[]"
+    indent = "  " * depth
+    return opening + "\n" + indent + "  " + (",\n" + indent + "  ").join(lines) + "\n" + indent + closing
+
+
+def render_roles(result):
+    return format_roles(result) + "\n"
+
+
+def render_outputs(result, skill_output, prompts):
+    """The generated files by name relative to the output root; the reviewer's text only when a stage file holds it."""
+    outputs = [("roles.json", render_roles(result)), skill_output]
+    if "review" in prompts:
+        source, text = prompts["review"]
+        review = str(Path(skill_output[0]).parent / "references/review.md")
+        outputs.append((review, f"<!-- {MARKER.format(f'factory/{source}')} -->\n{text}"))
+    return outputs
+
+
+def read_output(path):
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return b"", None
+    if not stat.S_ISREG(mode):
+        raise ValueError("expected a regular file, without symlinks")
+    return path.read_bytes(), stat.S_IMODE(mode)
+
+
+def write_output(path, content, mode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    output = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    temporary = Path(output.name)
+    try:
+        with output:
+            output.write(content)
+        temporary.chmod(0o644 if mode is None else mode)  # a temporary file starts as 0600
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def print_diff(name, before, after):
+    for line in difflib.unified_diff(
+        before.decode("utf-8", errors="replace").splitlines(keepends=True),
+        after.decode("utf-8").splitlines(keepends=True),
+        fromfile=name, tofile=f"{name} (generated)",
+    ):
+        sys.stderr.write(line)
+        if not line.endswith("\n"):
+            sys.stderr.write("\n\\ No newline at end of file\n")
+
+
+def update_outputs(root, outputs, check):
+    checked = []
+    for name, text in outputs:
+        path = root / name
+        try:
+            for folder in reversed(Path(name).parents):
+                if (root / folder).is_symlink() and folder != Path("."):
+                    raise ValueError(f"{folder} is a symlink")
+            before, mode = read_output(path)
+            checked.append((name, path, before, mode, text.encode("utf-8")))
+        except (OSError, ValueError) as error:
+            print(f"{name}: {error}", file=sys.stderr)
+            return 1
+    changed = False
+    for name, path, before, mode, after in checked:
+        if before == after:
+            print(f"{name}: ok")
+        elif check:
+            print_diff(name, before, after)
+            changed = True
+        else:
+            try:
+                write_output(path, after, mode)
+            except OSError as error:
+                print(f"{name}: {error}", file=sys.stderr)
+                return 1
+            print(f"{name}: written")
+    if changed:
+        print(f"Run {BUILD}", file=sys.stderr)
+    return int(changed)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--factory", type=Path, default=ROOT / "factory", metavar="DIR")
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    factory = Factory(args.factory)
+    result = factory.build()
+    if factory.errors:
+        for error in factory.errors:
+            print(error, file=sys.stderr)
+        return 1
+    outputs = render_outputs(result, factory.skill_output, factory.prompts)
+    return update_outputs(args.factory.absolute().parent, outputs, args.check)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

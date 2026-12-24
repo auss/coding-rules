@@ -1,0 +1,654 @@
+#!/usr/bin/env python3
+"""Print a launch plan: which model fills each requested role.
+
+Usage: plan-workers [--author-model M ...] [--minor-author M] [--author-family F] [--task FILE] [--raise-reason TEXT]
+       [--no-tests WHY] [ROLE ...]
+Pass --author-model once for every model that wrote part of the change. --minor-author names the
+author of the smaller share and steers the same-family reviewer fallback when no cross-family reviewer
+is left; it may name any --author-model or a writer (implementer-* or test-writer) planned in the same
+run. Without it, the first --author-model counts as that author. Families are looked up from the global role table
+(--roles), so a project override that replaces a role does not make an author unknown, and an author may be of a
+family the machine does not allow; --author-family is only for a single author model the table does not list.
+--exclude-model and --exclude-account skip a model or an account (a T3 provider instance, see accounts.py);
+--quota live reads the accounts from --settings (T3's settings file). A pick on an extra account carries
+"account" and "t3Instance".
+Every Antigravity instance of T3 is an extra account. One whose stored login is not found is not planned, and the
+unknown-quota block says so. Only when T3 has no account with a usable stored login is the terminal's own agy login a
+candidate; a pick on it carries "login": "agy terminal login" and no "t3Instance".
+--quota live asks T3 (`t3 usage limits`) and quota-axi for the raw limits of the providers in use, at the same time.
+A login behind CLIProxyAPI (CPA), found from the base address in its CLI's settings, is not planned on its own: all
+accounts of one provider behind one CPA are one candidate, the account pool <provider>-pool (with the CPA's host added
+when a provider has two). Only T3 can read it. Its spend priority is the mean of its accounts that are not spent, its
+quota left is the best account's, and it passes the capacity check when one account does. A pick on it carries "pool",
+and "account" and "t3Instance" too when the worker starts on an extra account. --exclude-account <provider>-pool
+skips it.
+Per account T3's number counts when it is at most 30 minutes old, none of its limits has reset since and it belongs to
+the worker's login; else quota-axi's does, which reads a Gemini account in a private home folder with a copy of its
+login (see agy_home.py). T3 is never made to refresh, and without T3 quota-axi alone is used.
+--quota FILE reads the limits from a file (format in quota.py). Models are ordered by our own spend priority: those
+that pass the capacity check (the quota floor, and lasting 30 minutes or until the reset) by it, then those without
+one, then unknown quota, then those that fail the check, flagged for the owner. A model with a limit at 0% is left out. Unknown
+quota of a candidate that could have been picked is explained in the text and in JSON's unknownQuota list, which
+stays empty with --quota none.
+~/.config/coding-rules/machine.json may list the model families allowed on this machine, as {"families": [...]}.
+It is read first, then a project's .agents/roles.json (see override.py), both before anything is planned or Jev is
+asked; a mistake in either exits 2 with the file's path and the problem. No worker or reviewer is planned from a
+family the machine does not allow, a project override can only cut that list further, and the plan then has a
+`families allowed:` note naming the families that can really be used.
+When exactly one family is allowed and it wrote part of the change, no other family can review or write the tests,
+so the plan takes both from that family. The reviewer is a model that is not an author model. When there is none, or
+none passes the capacity check while an author model does, a fresh session of an author model reviews: the minor
+author's model when it is a reviewer candidate that passes, else the first by rank. The note says so, and
+reviewerFallback stays null. The test writer is a model that is not an author model, or, with an implementer
+planned, one that is not a planned implementer's model, since a model never tests its own work. With no implementer
+planned the authors implement, so an author model never writes the tests. A plan with writers but no reviewer role
+carries the same reviewer note and starts no reviewer.
+The project file may replace roles with models the role table lists, whose family, quota and testsFirst
+then come from the table, and may only tighten the families and the limits. A model with an effort cap and no
+effort is planned at the cap, with a note.
+ROLE is a key of the role table, e.g. implementer-hard, test-writer, reviewer, scout.
+--task FILE sends the task file's Request and Spec sections to Jev (see tier.py), which picks the tier: tiny (no
+implementer) or an implementer role, added when no implementer ROLE is given. A higher implementer ROLE moves the
+task up and needs --raise-reason; a lower one is refused. When Jev is skipped, the given implementer ROLE stands.
+In the same request Jev says, from the role table's reviewRules, whether the change needs a cross-family review; the
+plan's `review:` note and `review` entry give the decision. After `none` a reviewer ROLE is still planned, and the
+plan no longer predicts a reviewer when none was asked for. When Jev is skipped there, the orchestrator decides.
+In the same request Jev says too, from the role table's testRules, whether the change has behavior a test can
+check; the plan's `tests:` note and `tests` entry give the decision. After `none` no test writer is added and no
+implementer that works tests first is planned; a test-writer ROLE is still planned. When Jev is skipped there, the
+orchestrator decides: --no-tests WHY plans no test writer and shows WHY to the owner. It needs --task, contradicts a
+test-writer ROLE, and is refused when Jev answered: dropping a test writer that Jev's answer keeps needs the owner's
+approval in the launch plan.
+Exit codes: 0 with the plan on stdout; 2 with the reason on stderr and no plan, for a usage error, an author model
+or family the role table does not resolve, or a wrong machine.json or project override.
+"""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import accounts
+import override
+import quota as quotas
+import tier
+
+DEFAULT_ROLES = Path.home() / ".agents" / "roles.json"
+
+
+def find_override(project):
+    for d in [Path(project).resolve(), *Path(project).resolve().parents]:
+        f = d / ".agents" / "roles.json"
+        if override.present(f) and f.resolve() != DEFAULT_ROLES.resolve():
+            return f
+        if (d / ".git").exists():
+            return None
+    return None
+
+
+def family_allowed(table, family):
+    """True when the table lets workers and reviewers of this family be planned."""
+    return (family not in table.get("limits", {}).get("excludeFamilies", [])
+            and ("families" not in table or family in table["families"]))
+
+
+def load_quota(source, settings, table, excluded=()):
+    """Return (quota, notes). quota maps each provider in use to the readings of the accounts and account pools to try,
+    the main login first, without those in `excluded`. ValueError when `source` names a file that is no quota file."""
+    if source == "none":
+        return None, []
+    in_use = {}
+    for c in (c for candidates in table["roles"].values() for c in candidates if family_allowed(table, c["family"])):
+        in_use.setdefault(c.get("quota"), {})[c["model"]] = None
+    readable = {p for p in in_use if quotas.has_source(p, table)}
+    if source == "live":
+        readings, notes = quotas.read_live(settings, {p: list(models) for p, models in in_use.items() if p}, table,
+                                           excluded)
+    else:
+        readings, notes = quotas.read_file(source, readable)
+    readings += [quotas.Reading(p, None, True, reasons=(quotas.NO_SOURCE,)) for p in in_use.keys() - readable
+                 if all(r.provider != p for r in readings)]
+    quota = {provider: [] for provider in in_use}
+    for reading in sorted(readings, key=lambda reading: not reading.main):
+        if reading.account not in excluded and reading.pool not in excluded:
+            quota.setdefault(reading.provider, []).append(reading)
+    return quota, notes
+
+
+def label(pick):
+    """The model as notes name it, with its account pool, its extra account or the terminal's agy login."""
+    where = pick.get("pool") or pick.get("account") or pick.get("login")
+    return f"{pick['model']} on {where}" if where else pick["model"]
+
+
+def option_key(pick):
+    return pick.get("quota"), pick.get("pool"), pick.get("account"), pick["model"]
+
+
+def rank(rating):
+    """Sort key: passes with a spend priority, passes without one, unknown, fails. Within a group, the higher
+    priority and then the more quota left comes first."""
+    priority = rating.spend_priority
+    group = 4 if rating.failed else 3 if rating.left is None else 2 if priority is None else 1
+    return group, priority is None, -(priority or 0), -(rating.left or 0)
+
+
+def choose(candidates, quota, rate, eligible, considered=None):
+    """Return (candidate, rating): the best eligible candidate by rank, then table order, then account order.
+
+    Every candidate is tried on each account and account pool of its provider; a pick on a pool carries "pool", and one
+    that starts on an extra account "account". One with a limit at 0%, or on which no worker can start, is dropped.
+    `considered` collects the reading and rating of everything tried.
+    """
+    options = []
+    for i, c in enumerate(candidates):
+        if not eligible(c):
+            continue
+        for j, reading in enumerate((quota or {}).get(c.get("quota"), [None])):
+            rating = rate(c, reading)
+            pick = {**c, **({"pool": reading.pool} if reading and reading.pool else {}),
+                    **({"account": reading.account} if reading and not reading.main else {}),
+                    **({"login": reading.login} if reading and reading.login else {})}
+            if considered is not None:
+                considered[option_key(pick)] = pick, rating, reading
+            if not rating.spent and (reading is None or reading.startable):
+                options.append(((rank(rating), i, j), pick, rating))
+    if not options:
+        return None, None
+    _, pick, rating = min(options, key=lambda option: option[0])
+    return pick, rating
+
+
+def describe(failure, floor):
+    if failure.reason == "below_quota_floor":
+        return f"{failure.limit} has {failure.left}% left, below the quota floor of {floor}%"
+    return f"{failure.limit} has {failure.left}% left, which runs out within {quotas.LASTS // 60} minutes at its pace so far"
+
+
+def passed_over_notes(role, pick, considered, floor):
+    """One note for each candidate that a limit pushed down or out of the choice for this role."""
+    chosen = option_key(pick) if pick else None
+    # Without a spend priority, a candidate is pushed down only below one that has it.
+    ranked = chosen is not None and considered[chosen][1].spend_priority is not None
+    for key, (option, rating, _) in considered.items():
+        if key == chosen:
+            continue
+        who = label(option)
+        if rating.spent:
+            yield f"{role}: {who} is left out: {rating.spent} is at 0%"
+        elif rating.failed:
+            reasons = "; ".join(describe(f, floor) for f in rating.failed)
+            yield f"{role}: {who} fails the capacity check: {reasons}"
+        elif rating.unrated and ranked:
+            yield (f"{role}: {who} has no spend priority: {rating.unrated} lacks a usable reset, length or "
+                   "reading time")
+
+
+def unknown_quota(roles, resolutions, providers):
+    """Group unknown options, and pools with an account that could not be read, by provider, account pool and extra
+    account, in plan order."""
+    groups = {}
+    for role, considered, chosen in sorted(resolutions, key=lambda resolution: roles.index(resolution[0])):
+        for key, (_, rating, reading) in considered.items():
+            if reading is None or rating.left is not None and not (reading.pool and reading.reasons):
+                continue
+            picked = key == chosen
+            if quotas.NO_SOURCE in reading.reasons and not picked:
+                continue
+            provider, pool, account, model = key
+            group = provider, pool, account
+            if group not in groups:
+                counts = {"accounts": len(reading.accounts),
+                          "accountsRead": sum(bool(account.limits) for account in reading.accounts)}
+                entry = {"provider": provider, **({"pool": pool, **counts} if pool else {}),
+                         **({"account": account} if account else {}),
+                         **({"login": reading.login} if reading.login else {}), "candidateFor": [], "chosenFor": []}
+                groups[group] = entry, reading, {}
+            entry, _, models = groups[group]
+            models[model] = None
+            if role not in entry["candidateFor"]:
+                entry["candidateFor"].append(role)
+            if picked and role not in entry["chosenFor"]:
+                entry["chosenFor"].append(role)
+    entries = []
+    for entry, reading, models in groups.values():
+        entry["reasons"], entry["action"] = quotas.explain_unknown(reading, providers.get(entry["provider"], {}), models)
+        entries.append(entry)
+    return entries
+
+
+def capped_effort(model, effort, caps):
+    """The effort under the strictest cap whose key appears in the model id; with no effort given, that cap."""
+    cap = override.cap_for(model, caps)
+    if cap is None:
+        return effort
+    if not effort:
+        return cap
+    return min(effort, cap, key=override.EFFORTS.index)
+
+
+class MinorAuthorError(ValueError):
+    """--minor-author names neither an --author-model nor a planned writer."""
+
+
+def build_plan(table, roles, quota, authors=(), notes=None, excluded_models=(), minor_author=None,
+               review_needed=True, tests_needed=True, machine_families=None):
+    routes = table.get("routes", {})
+    limits = table.get("limits", {})
+    allowed = set(table["families"]) if "families" in table else None
+    floor = limits.get("quotaFloor", override.DEFAULT_LIMITS["quotaFloor"])
+
+    def permitted(c):
+        return family_allowed(table, c["family"]) and c["model"] not in excluded_models
+
+    def rate(c, reading):
+        return quotas.rate(reading, table.get("providers", {}).get(c.get("quota"), {}), c["model"], floor)
+
+    authors = list(authors)
+    orchestrator = authors[0] if authors else None
+    workers, notes = [], list(notes or [])
+    roles = list(roles)
+    reviewer_fallback = None
+    resolutions = []
+
+    def is_writer(role):
+        return role.startswith("implementer") or role == "test-writer"
+
+    def one_family_wrote(families):
+        """True when exactly one family is allowed and it is one of `families`: then no model of a family that
+        wrote none of the change can review or write the tests, and a model of that family does it instead."""
+        return allowed is not None and len(allowed) == 1 and allowed <= families
+
+    def scope():
+        """The one family allowed, and where that is declared: the machine's file, or else the project override."""
+        return (f"only {', '.join(sorted(allowed))} is allowed here" if machine_families is not None
+                else f"the project allows only {', '.join(sorted(allowed))}")
+
+    def other_model_review_note(pick):
+        return f"reviewer: no cross-family review, {scope()}; {pick['model']} reviews instead"
+
+    def fresh_review_note(pick, reason):
+        return f"reviewer: no cross-family review, {scope()}; {reason}, so a fresh {pick['model']} session reviews"
+
+    def pick_reviewer(considered=None):
+        """Return (pick, rating, kind, reason), kind one of cross, override, fresh_session, same_family, none."""
+        candidates = table["roles"].get("reviewer") or []
+        author_families = {a["family"] for a in authors}
+        author_models = {a["model"] for a in authors}
+
+        def best(among, eligible=lambda c: True):
+            return choose(among, quota, rate, eligible, considered)
+
+        pick, rating = best(candidates, lambda c: permitted(c) and c["family"] not in author_families)
+        if pick is not None:
+            return pick, rating, "cross", None
+
+        if one_family_wrote(author_families):
+            others = [c for c in candidates if permitted(c) and c["model"] not in author_models]
+            pick, rating = best(others)
+            if pick is not None and not rating.failed:
+                return pick, rating, "override", None
+            # Every other model of the family is spent or fails the capacity check, or there is none: a fresh
+            # session of an author model reviews when one passes. It is the minor author's model when that is such
+            # a candidate, else the first by rank.
+            mine = [c for c in candidates if permitted(c) and c["model"] in author_models]
+            minor = next((a for a in authors if a["model"] == minor_author), None) or orchestrator
+            fresh, fresh_rating = best([c for c in mine if minor and c["model"] == minor["model"]])
+            if fresh is None or fresh_rating.failed:
+                fresh, fresh_rating = best(mine)
+            if fresh is not None and (not fresh_rating.failed or not others):
+                reason = ("every reviewer model wrote part of the change" if not others
+                          else "no other model passes the capacity check")
+                return fresh, fresh_rating, "fresh_session", reason
+            if pick is not None:
+                return pick, rating, "override", None
+
+        if len(author_families) < 2:
+            return None, None, "none", None
+        # Without --minor-author, the orchestrator delegates and so writes least; with no
+        # --author-model at all, the last planned writer (a test writer comes after implementers).
+        default_minor, default_why = ((orchestrator, "the first --author-model") if orchestrator
+                                      else (authors[-1], "the last planned writer"))
+        minor = next((a for a in authors if a["model"] == minor_author), None) or default_minor
+        families = list(dict.fromkeys([minor["family"]] + [a["family"] for a in authors]))
+        for family in families:
+            in_family = [c for c in candidates if c["family"] == family]
+            pick, rating = best(in_family, lambda c: permitted(c) and c["model"] not in author_models)
+            if pick is None or rating.failed:
+                # An author model that passes or is unknown beats a fresh one that fails the capacity check.
+                any_pick, any_rating = best(in_family, permitted)
+                if any_pick is not None and (pick is None or not any_rating.failed):
+                    pick, rating = any_pick, any_rating
+            if pick is None:
+                continue
+            if family != minor["family"]:
+                why = f"{minor['model']}'s family has no reviewer, so the {family} family reviews"
+                if minor_author is None:
+                    why += "; pass --minor-author to change this"
+            elif minor_author is None:
+                why = (f"{minor['model']} ({default_why}) is taken to have written the smaller share; "
+                       "pass --minor-author to change this")
+            else:
+                why = f"{minor_author} wrote the smaller share"
+            return pick, rating, "same_family", f"every reviewer family already wrote part of the change; {why}"
+        return None, None, "none", None
+
+    def add_worker(role, pick, rating):
+        given = pick.get("effort")
+        effort = capped_effort(pick["model"], given, limits.get("effortCaps", {}))
+        account = pick.get("account")
+        model = label(pick)
+        if effort != given:
+            change = (f"has no effort, so the {effort} cap is used" if not given
+                      else f"effort lowered from {given} to the {effort} cap")
+            notes.append(f"{role}: {model} {change}")
+        if rating.failed:
+            reasons = "; ".join(describe(f, floor) for f in rating.failed)
+            notes.append(f"{role}: {model} fails the capacity check: {reasons}: ask the owner before using it")
+        check = None if rating.left is None else {
+            "passed": not rating.failed,
+            "failed": [{"limit": f.limit, "left": f.left, "reason": f.reason} for f in rating.failed]}
+        workers.append({"role": role, "model": pick["model"], "effort": effort, "family": pick["family"],
+                        "route": routes.get(pick["family"]), "quotaRemaining": rating.left, "capacityCheck": check,
+                        "spendPriority": rating.spend_priority, **({"pool": pick["pool"]} if "pool" in pick else {}),
+                        **({"account": account, "t3Instance": account} if account else {}),
+                        **({"login": pick["login"]} if "login" in pick else {})})
+
+    def implementing(extra=None):
+        """The models that write the production change, with `extra` (an implementer candidate not planned yet)
+        added: the planned implementers', or the authors' when none is planned, as they implement then."""
+        models = {w["model"] for w in workers if w["role"].startswith("implementer")}
+        models.update([extra["model"]] if extra else [])
+        return models or {a["model"] for a in authors}
+
+    def may_write_tests(c, wrote, extra=None):
+        """The one rule for who writes the tests, for resolve("test-writer") and test_writer_possible() alike.
+        `wrote` are the families that wrote the change and `extra` an implementer candidate not planned yet.
+        A test writer comes from a family that wrote none of it. Where only one family is allowed and it wrote
+        part of it, a model of that family writes the tests instead, but never one that implements, as a model
+        does not test its own work."""
+        if c["family"] not in wrote:
+            return True
+        return one_family_wrote(wrote) and c["model"] not in implementing(extra)
+
+    def record(role, considered, pick):
+        chosen = option_key(pick) if pick else None
+        if role.startswith("implementer"):
+            considered = {key: value for key, value in considered.items()
+                          if (key == chosen or not value[0].get("testsFirst")
+                              or test_writer_possible(value[0]))}
+        resolutions.append((role, considered, chosen))
+
+    def resolve(role, extra=lambda c: True):
+        nonlocal reviewer_fallback
+        considered = {}
+        if role == "reviewer":
+            pick, rating, kind, reason = pick_reviewer(considered)
+            record(role, considered, pick)
+            if kind == "none":
+                notes.extend(passed_over_notes(role, None, considered, floor))
+                notes.append("reviewer: no cross-family reviewer available, ask the owner how to review")
+                return
+            if kind == "override":
+                notes.append(other_model_review_note(pick))
+            if kind == "fresh_session":
+                notes.append(fresh_review_note(pick, reason))
+            if kind == "same_family":
+                reviewer_fallback = {"model": pick["model"], "family": pick["family"], "reason": reason}
+                notes.append(f"reviewer: same-family fallback {pick['model']} ({pick['family']}): {reason}")
+            add_worker("reviewer", pick, rating)
+            notes.extend(passed_over_notes(role, pick, considered, floor))
+            return
+        candidates = table["roles"].get(role)
+        if candidates is None:
+            raise SystemExit(f"unknown role: {role}")
+        author_families = {a["family"] for a in authors}
+        # A test writer comes from a family that wrote none of the change; with no behavior to test, no implementer
+        # works tests first.
+        def eligible(c):
+            return (permitted(c) and extra(c)
+                    and (role != "test-writer" or may_write_tests(c, author_families))
+                    and not (not tests_needed and role.startswith("implementer") and c.get("testsFirst")))
+
+        pick, rating = choose(candidates, quota, rate, eligible, considered)
+        author_models = {a["model"] for a in authors}
+        if role == "test-writer" and pick is not None and pick["model"] in author_models:
+            # Only with one family allowed: a model that wrote nothing goes first unless it fails the capacity check.
+            other, other_rating = choose(candidates, quota, rate,
+                                         lambda c: eligible(c) and c["model"] not in author_models)
+            if other is not None and not other_rating.failed:
+                pick, rating = other, other_rating
+        record(role, considered, pick)
+        if pick is None:
+            notes.extend(passed_over_notes(role, None, considered, floor))
+            notes.append(f"{role}: no available candidate")
+            return
+        if role == "test-writer" and pick["family"] in author_families:
+            notes.append(f"test-writer: no other family, {scope()}; {pick['model']} writes the tests instead")
+        add_worker(role, pick, rating)
+        notes.extend(passed_over_notes(role, pick, considered, floor))
+        if is_writer(role):
+            authors.append(pick)
+
+    def test_writer_possible(extra=None):
+        """Whether a test writer can be planned: for the plan as it stands, or with `extra`, an implementer
+        candidate that is not planned (yet)."""
+        wrote = {a["family"] for a in authors} | ({extra["family"]} if extra else set())
+        pick, _ = choose(table["roles"].get("test-writer", []), quota, rate,
+                         lambda c: permitted(c) and may_write_tests(c, wrote, extra))
+        return pick is not None
+
+    for role in [r for r in roles if r not in ("test-writer", "reviewer")]:
+        noted = len(notes)
+        resolve(role)
+        pick = authors[-1] if authors and workers and workers[-1]["role"] == role and role.startswith("implementer") else None
+        if pick and pick.get("testsFirst") and not test_writer_possible():
+            workers.pop()
+            authors.pop()
+            resolutions.pop()
+            del notes[noted:]  # they describe the choice that is dropped
+            source = "" if one_family_wrote({pick["family"]}) else " from another family"
+            notes.append(f"{role}: {pick['model']} works tests first, but no test writer{source} is available")
+            resolve(role, extra=lambda c: not c.get("testsFirst"))
+    tests_first = [a for a in authors if a.get("testsFirst")]
+    if tests_first:
+        if "test-writer" not in roles:
+            roles.insert(0, "test-writer")
+            who = "the same family" if one_family_wrote({a["family"] for a in authors}) else "another family"
+            notes.append(f"test-writer added: {tests_first[0]['model']} works tests first, "
+                         f"so {who} writes the failing tests before it implements")
+        else:
+            notes.append(f"test-writer runs first: {tests_first[0]['model']} works tests first")
+        roles.remove("test-writer")
+        first = min(i for i, r in enumerate(roles) if r.startswith("implementer"))
+        roles.insert(first, "test-writer")
+    for role in [r for r in roles if r == "test-writer"]:
+        if not tests_needed:
+            notes.append("test-writer: planned by the orchestrator, although Jev found no testable behavior")
+        resolve(role)
+    # Checked here, not in main(): planned writers are valid minor authors, and they are known only now.
+    minor_author_choices = list(dict.fromkeys(a["model"] for a in authors))
+    if minor_author is not None and minor_author not in minor_author_choices:
+        raise MinorAuthorError(f"--minor-author {minor_author} names neither an --author-model nor a writer "
+                               f"planned in this run; use one of: {', '.join(minor_author_choices) or 'none'}")
+    for role in [r for r in roles if r == "reviewer"]:
+        resolve(role)
+    workers.sort(key=lambda w: roles.index(w["role"]))
+    if review_needed and "reviewer" not in roles and any(is_writer(w["role"]) for w in workers):
+        pick, _, kind, reason = pick_reviewer()
+        author_list = ", ".join(a["model"] for a in authors)
+        if kind == "same_family":
+            reviewer_fallback = {"model": pick["model"], "family": pick["family"], "reason": reason}
+            notes.append(f"reviewer: no cross-family reviewer is left once {author_list} count as authors; "
+                         f"the review will be a same-family fallback by {pick['model']} ({pick['family']}): {reason}")
+        elif kind == "override":
+            notes.append(other_model_review_note(pick))
+        elif kind == "fresh_session":
+            notes.append(fresh_review_note(pick, reason))
+        elif kind == "none":
+            notes.append(f"reviewer: no reviewer is left once {author_list} count as authors: "
+                         "ask the owner how to review")
+    max_workers = limits.get("maxWorkers", override.DEFAULT_LIMITS["maxWorkers"])
+    exceeds = len(workers) > max_workers
+    if exceeds:
+        notes.append(f"{len(workers)} workers exceeds the limit of {max_workers}: the owner must approve this explicitly")
+    return {"workers": workers, "notes": list(dict.fromkeys(notes)), "exceedsMaxWorkers": exceeds,
+            "reviewerFallback": reviewer_fallback,
+            "unknownQuota": unknown_quota(roles, resolutions, table.get("providers", {}))}
+
+
+def fail(message):
+    print(f"plan-workers: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+def resolve_author_family(table, model, family):
+    """Return the author's family in the global role table's names, so a project override that replaces a role
+    does not make an author unknown. Exits when it is unknown, ambiguous, or contradicted."""
+    candidates = [c for cs in table["roles"].values() for c in cs]
+    known = sorted({c["family"] for c in candidates} | set(table.get("routes", {})))
+    listed = sorted({c["family"] for c in candidates if c["model"] == model})
+    if family is None:
+        if len(listed) == 1:
+            return listed[0]
+        if listed:
+            fail(f"{model} is listed under several families ({', '.join(listed)}): pass --author-family")
+        fail(f"{model} is not in the role table: pass --author-family, one of {', '.join(known)}")
+    if family not in known:
+        fail(f"unknown --author-family {family}: use the role table's name, one of {', '.join(known)}")
+    if listed and family not in listed:
+        fail(f"--author-family {family} contradicts the role table, which lists {model} under {', '.join(listed)}")
+    return family
+
+
+def render(plan):
+    workers = plan["workers"]
+    rows = [(w["role"].capitalize(),
+             f"{w['model']} / {w['effort']}" if w["effort"] else w["model"],
+             f"via {w['route'] or '?'}" + (f", {w['pool']}" if "pool" in w else "") +
+             (f", account {w['account']}" if "account" in w else "") + (f", {w['login']}" if "login" in w else ""),
+             "(quota unknown)" if w["quotaRemaining"] is None else f"(quota {w['quotaRemaining']}%" +
+             (f", spend priority {w['spendPriority']}" if w.get("spendPriority") is not None else "") + ")") for w in workers]
+    widths = [max((len(r[i]) for r in rows), default=0) for i in range(3)]
+    lines = [f"Launch plan ({len(workers)} worker{'s' if len(workers) != 1 else ''}):"]
+    lines += ["  " + "  ".join(cell.ljust(widths[i]) for i, cell in enumerate(r[:3])) + "  " + r[3] for r in rows]
+    lines.extend(quotas.unknown_lines(plan["unknownQuota"]))
+    lines += [f"  Note: {n}" for n in plan["notes"]]
+    lines.append("Approve?")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    os.environ.pop("TYPESAFE_API_KEY", None)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("roles", nargs="*")
+    ap.add_argument("--task", help="task file with Request and Spec sections")
+    ap.add_argument("--raise-reason", help="reason for raising Jev's tier")
+    ap.add_argument("--no-tests", help="with --task, only when Jev is skipped: why the change has no behavior a "
+                                       "test can check, so no test writer is planned")
+    ap.add_argument("--roles", dest="roles_file", default=str(DEFAULT_ROLES))
+    ap.add_argument("--project", default=os.getcwd())
+    ap.add_argument("--quota", default="live", help="'live' (ask T3, then quota-axi), 'none', or a quota file (see quota.py)")
+    ap.add_argument("--author-model", action="append", default=[], help="repeat for every model that wrote the change")
+    ap.add_argument("--author-family", help="only with a single --author-model the role table does not list")
+    ap.add_argument("--exclude-model", action="append", default=[], help="skip this model, e.g. one that just failed")
+    ap.add_argument("--minor-author", help="model taken to have written the smaller share: an --author-model or a writer planned this run; default is the first --author-model")
+    ap.add_argument("--settings", default=str(accounts.DEFAULT_SETTINGS), help="T3 settings, read with --quota live")
+    ap.add_argument("--exclude-account", action="append", default=[],
+                    help="skip this account, e.g. one that refused to start, or this account pool, e.g. codex-pool")
+    ap.add_argument("--format", choices=["text", "json"], default="text")
+    args = ap.parse_args(argv)
+    if not args.roles and not args.task:
+        fail("give at least one ROLE or --task")
+    if args.raise_reason is not None and not args.task:
+        fail("--raise-reason needs --task")
+    if args.no_tests is not None:
+        if not args.task:
+            fail("--no-tests needs --task: it stands only when Jev is skipped")
+        if not args.no_tests.strip():
+            fail("--no-tests needs a reason: say why the change has no behavior a test can check")
+        if "test-writer" in args.roles:
+            fail("--no-tests contradicts the test-writer ROLE, which asks for a test writer: pass one of them")
+    task_text = None
+    if args.task:
+        try:
+            task_text = tier.read_task(args.task)
+        except (OSError, ValueError) as exc:
+            fail(str(exc))
+    global_table = json.loads(Path(args.roles_file).read_text())
+    notes = []
+    try:
+        machine_families = override.machine_families(override.MACHINE_FILE, global_table)
+    except ValueError as exc:
+        fail(f"{override.MACHINE_FILE}: {exc}")
+    table = global_table
+    if machine_families is not None:
+        table = override.restrict(table, machine_families)
+    override_path = find_override(args.project)
+    project_families = False
+    if override_path:
+        try:
+            doc = override.read(override_path)
+            table = override.apply(doc, table)
+        except ValueError as exc:
+            fail(f"{override_path}: {exc}")
+        project_families = "families" in doc
+    if machine_families is not None:
+        usable = sorted(set(table["families"]) - set(table.get("limits", {}).get("excludeFamilies", [])))
+        table = {**table, "families": usable}
+        source = "this machine's list" + (" and the project override" if project_families else "")
+        notes.append(f"families allowed: {', '.join(usable) or 'none'} ({source})")
+    if args.author_family and len(args.author_model) != 1:
+        fail("--author-family works with exactly one --author-model, so no author's model is planned as its reviewer")
+    authors = [{"model": m, "family": resolve_author_family(global_table, m, args.author_family)}
+               for m in args.author_model]
+    tier_plan = review_plan = tests_plan = None
+    review_needed = tests_needed = True
+    if task_text is not None:
+        rules = table.get("tierRules", [])
+        sections = {name: table.get(section["rules"], []) for name, section in tier.SECTIONS.items()}
+        try:
+            tier.check_rules(rules)
+            for name, section in tier.SECTIONS.items():
+                tier.check_rules(sections[name], section["rules"], key=name, allowed=tier.DECISIONS)
+            answers = tier.ask(task_text, rules, sections["review"], tests_rules=sections["tests"])
+            args.roles, note, tier_plan = tier.apply(answers["rule"], args.roles, args.raise_reason)
+        except ValueError as exc:
+            fail(str(exc))
+        review_plan, tests_plan = answers["review"], answers["tests"]
+        review_note = tier.decision_note(review_plan, "review") if sections["review"] else None
+        tests_note = tier.decision_note(tests_plan, "tests") if sections["tests"] else None
+        if args.no_tests is not None:
+            if tests_plan["source"] != "jev-skipped":
+                kept = (f"Jev answered tests {tests_plan['decision']} ({tests_plan['status']}, confidence "
+                        f"{tests_plan['confidence']})" if tests_plan["source"] == "jev" else
+                        "the role table has no testRules, so tests are required")
+                fail(f"--no-tests stands only when Jev is skipped, but {kept}: to plan no test writer against that, "
+                     "ask the owner to approve dropping the test writer in the launch plan")
+            tests_plan, tests_note = tier.none_by_orchestrator(tests_plan, args.no_tests)
+        review_needed = review_plan["decision"] != "none"
+        tests_needed = tests_plan["decision"] != "none"
+        notes[:0] = [n for n in (note, review_note, tests_note) if n is not None]
+    try:
+        quota, quota_notes = load_quota(args.quota, args.settings, table, set(args.exclude_account))
+    except ValueError as exc:
+        fail(f"{args.quota}: {exc}")
+    notes += quota_notes
+    try:
+        plan = build_plan(table, args.roles, quota, authors, notes, excluded_models=set(args.exclude_model),
+                          minor_author=args.minor_author, review_needed=review_needed, tests_needed=tests_needed,
+                          machine_families=machine_families)
+    except MinorAuthorError as exc:
+        fail(str(exc))
+    if tier_plan is not None:
+        plan["tier"] = tier_plan
+    if review_plan is not None:
+        plan["review"] = review_plan
+    if tests_plan is not None:
+        plan["tests"] = tests_plan
+    print(json.dumps(plan, indent=2) if args.format == "json" else render(plan))
+
+
+if __name__ == "__main__":
+    main()

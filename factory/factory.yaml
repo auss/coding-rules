@@ -1,0 +1,177 @@
+schemaVersion: "0.2.0"
+name: coding-rules
+description: The default way of working with several LLMs on every change to a repository.
+codeForges: [github]
+# Not the factory's scope: it works in whichever repo the session is opened in.
+# Listed here only because another factory file names it.
+repositories:
+  - {owner: auss, name: coding-rules, deferred: true}
+workerDefaults: {}
+x-coding-rules:
+  limits:
+    maxWorkers: 4
+    quotaFloor: 10
+    excludeFamilies: [grok]
+    # These apply to workers only, not to the orchestrator.
+    effortCaps:
+      claude-opus-5-6: medium
+      gpt-6.2-sol: medium
+      gpt-6.3-astra: low
+      glm-5.4: high
+  # The provider names each quota source knows. The build refuses a quota name neither knows.
+  quotaSources:
+    quota-axi: [claude, codex, cursor, copilot, grok, kimi, zai, agy, alibaba, opencode-go, commandcode, minimax, mimo, deepseek, openrouter, elevenlabs, devin, muse, higgsfield]
+    t3: [antigravity, claudeAgent, codex, cursor, opencode]
+  # Keyed by a candidate's quota name. A limit not listed here counts for every model of its provider.
+  # names: every name of the limit, from either source. models: counts only for these ([] for none).
+  # exceptModels: counts for all but these. hours: the length, used when the reading gives none.
+  providers:
+    claude:
+      signIn: claude auth login
+      t3: claudeAgent
+      limits:
+        - {names: [seven_day_fable, "model:fable"], models: [fable]}
+    codex:
+      signIn: codex login
+    agy:
+      signIn: agy login
+      t3: antigravity
+      limits:
+        - {names: [gemini-5h, gemini_5h], models: [gemini], hours: 5}
+        - {names: [gemini-weekly, gemini_weekly], models: [gemini], hours: 168}
+        - {names: [3p-5h, claude_gpt_5h], models: [claude, gpt], hours: 5}
+        - {names: [3p-weekly, claude_gpt_weekly], models: [claude, gpt], hours: 168}
+    zai:
+      signIn: opencode auth login
+      limits:
+        - {names: [mcp_month], models: []}
+        - {names: [five_hour], hours: 5}
+    cursor:
+      signIn: cursor-agent login
+      limits:
+        - {names: [apiPercentUsed, api_usage], exceptModels: [composer]}
+  # Each name is the route launch-worker takes. A family has only one harness.
+  harnesses:
+    claude: {family: claude, quota: claude}
+    codex: {family: gpt, quota: codex}
+    agy: {family: gemini, quota: agy}
+    opencode: {family: glm, quota: zai}
+    cursor-agent: {family: cursor, quota: cursor}
+blueprint:
+  worker: orchestrator
+  start: {to: specify}
+  x-coding-rules:
+    # The frontmatter of the generated SKILL.md. The description decides when a harness loads it.
+    skill:
+      name: multi-llm-default
+      description: "Multi-LLM default for every change to a repository. Use for every task that changes files in a repository, code or not, and whenever you are about to hand work to another model."
+  stages:
+    specify:
+      description: Settle what to build and write the task file before planning.
+      worker: orchestrator
+      prompt: {file: stages/specify.md}
+      outputs: The task file with Request and Spec.
+      gates:
+        owner_questions:
+          when: The owner is available and only they can answer a question needed to specify the change.
+          prompt: Ask the open questions needed to finish the Spec or reproduce the bug.
+          outputs: The owner's answers or the information needed to continue.
+      to:
+        - {stage: plan, when: The task file is ready.}
+        - {stage: end, when: "The work is too big or too vague for one change, or required answers are unavailable, including for a bug that cannot be reproduced."}
+      x-coding-rules:
+        # Jev answers these in one call, which plan-workers makes in the stage plan. The build wants them on the first stage.
+        rules:
+          tier:
+            - {"tier": "tiny", "min_confidence": 0.9, "when": "Tiny: at most about 20 changed lines in one or two files, such as a typo, a constant, or a one-function fix, and nothing touching a schema migration, concurrency, a public interface, or security-sensitive code (authentication, tokens, sessions, permissions, secrets, crypto)."}
+            - {"tier": "implementer-routine", "when": "Routine: more than a tiny edit, but specified, in known files, with a contained blast radius and no migration, concurrency, or security-sensitive path."}
+            - {"tier": "implementer-hard", "when": "Hard: many files or an unclear blast radius, a schema or data migration, concurrency, security-sensitive paths (authentication, tokens, sessions, permissions, secrets, crypto) of any size, or work that already failed once."}
+          review:
+            - {"review": "none", "min_confidence": 0.9, "when": "No review: the change touches only documents that record or explain (ADRs, a glossary, READMEs, research notes), or it is an edit to code that cannot change behavior (comments, formatting, typos in strings nothing parses)."}
+            - {"review": "required", "when": "Review: the change touches anything a machine or an agent executes (source, scripts, tests, configuration, hooks, or instructions an agent follows as steps, such as skills, AGENTS.md, and run books) and can change behavior. A change that touches both documents and code counts as code."}
+          tests:
+            - {"tests": "none", "min_confidence": 0.9, "when": "No testable behavior: the change edits only documents, instructions an agent reads (skills, AGENTS.md, run books), comments, or wording, so a test could only pin its text."}
+            - {"tests": "required", "when": "Testable behavior: the change alters what a script, a hook, a program, or a configuration does, even when it also edits documents or instructions."}
+    plan:
+      description: Print the launch plan and get it approved when needed.
+      worker: orchestrator
+      prompt: {file: stages/plan.md}
+      outputs: The launch plan - the tier, the workers it names, and whether the change needs a review and tests.
+      gates:
+        launch_plan:
+          when: "The plan starts any worker other than a lone reviewer, you made a decision Jev was skipped for (the review, or --no-tests), or you ask to skip a review or tests the plan requires."
+          prompt: Show the launch plan as printed and ask the owner to approve or reject it.
+          outputs: approve, or reject with or without what to change.
+      to:
+        - {stage: specify, when: launch_plan is reject and changes what to build.}
+        - {stage: plan, when: launch_plan is reject and says what else to change.}
+        - {stage: end, when: launch_plan is reject without a change. Nothing is started.}
+        - {stage: scout, when: The plan names a scout.}
+        - {stage: write-tests, when: The plan names a test writer.}
+        - {stage: implement-hard, when: The plan names implementer-hard.}
+        - {stage: implement-routine, when: The plan names implementer-routine.}
+        - {stage: change-alone, when: The plan names no implementer.}
+    scout:
+      description: Research a question or explore the code, read-only.
+      worker: scout
+      prompt: {file: stages/scout.md}
+      to:
+        - {stage: end, when: The owner asked only for research.}
+        - {stage: write-tests, when: The plan names a test writer.}
+        - {stage: implement-hard, when: The plan names implementer-hard.}
+        - {stage: implement-routine, when: The plan names implementer-routine.}
+        - {stage: change-alone, when: The plan names no implementer.}
+    write-tests:
+      description: Write the failing tests that the implementer must make pass.
+      worker: test-writer
+      prompt: {file: stages/write-tests.md}
+      to:
+        - {stage: implement-hard, when: The plan names implementer-hard.}
+        - {stage: implement-routine, when: The plan names implementer-routine.}
+        - {stage: change-alone, when: The plan names no implementer.}
+    implement-routine:
+      description: Make a specified change in known files.
+      worker: implementer-routine
+      prompt: {file: stages/implement.md}
+      to: check
+    implement-hard:
+      description: Make a change with an unclear blast radius or a sensitive path.
+      worker: implementer-hard
+      prompt: {file: stages/implement.md}
+      to: check
+    change-alone:
+      description: Make a tiny change without an implementer.
+      worker: orchestrator
+      prompt: {file: stages/change-alone.md}
+      to: check
+    check:
+      description: Integrate the work, fix what is wrong, and run the repository's checks.
+      worker: orchestrator
+      prompt: {file: stages/check.md}
+      to:
+        - {stage: review, when: "The change needs a review and has not had one, or a fix since the last review was substantial."}
+        - {stage: review, when: "The change was planned without a review, grew to touch code, and has not had a review."}
+        - {stage: deliver, when: "No review is needed, or its findings are fixed, no fix was substantial, and each requirement it could not verify is proven or reported as open."}
+    review:
+      description: Review the finished change against its spec and for bugs, with a model from a family that wrote none of it.
+      worker: reviewer
+      prompt: {file: stages/review.md}
+      outputs: Findings with file, line and severity, or "no findings", and the requirements it could not verify.
+      gates:
+        reviewer_choice:
+          when: review-change exits 3.
+          prompt: Show the owner the message review-change printed and ask how to review.
+          outputs: The owner's decision on who reviews, or that this change goes without a review.
+      to:
+        - {stage: check, when: There are findings or requirements it could not verify.}
+        - {stage: deliver, when: "There are no findings and every requirement is verified, or the owner decided that the change goes without a review."}
+    deliver:
+      description: Report, open the PR, and see it merged.
+      worker: orchestrator
+      prompt: {file: stages/deliver.md}
+      gates:
+        owner_merge:
+          when: The project's AGENTS.md says the owner merges.
+          prompt: Tell the owner that the PR is ready to merge.
+          outputs: merged, or what to change first.
+      to: end

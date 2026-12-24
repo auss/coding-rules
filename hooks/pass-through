@@ -1,0 +1,10 @@
+#!/bin/sh
+# Run the repository's own hook of the same name, so a global core.hooksPath
+# does not hide it. rev-parse fails while `git init` or `git clone` is still
+# creating the repository; there is no repository hook to run then.
+common="$(git rev-parse --git-common-dir 2>/dev/null)" || exit 0
+hook="$common/hooks/${0##*/}"
+if [ -f "$hook" ] && [ -x "$hook" ] && ! [ "$hook" -ef "$0" ]; then
+    exec "$hook" "$@"
+fi
+exit 0

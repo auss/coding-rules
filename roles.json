@@ -1,0 +1,131 @@
+{
+  "generated": "By bin/build-factory from factory/. Never edit this file by hand: edit factory/ and run bin/build-factory.",
+  "limits": {
+    "maxWorkers": 4,
+    "quotaFloor": 10,
+    "excludeFamilies": ["grok"],
+    "effortCaps": {
+      "claude-opus-5-6": "medium",
+      "gpt-6.2-sol": "medium",
+      "gpt-6.3-astra": "low",
+      "glm-5.4": "high"
+    }
+  },
+  "quotaSources": {
+    "quota-axi": ["claude", "codex", "cursor", "copilot", "grok", "kimi", "zai", "agy", "alibaba", "opencode-go", "commandcode", "minimax", "mimo", "deepseek", "openrouter", "elevenlabs", "devin", "muse", "higgsfield"],
+    "t3": ["antigravity", "claudeAgent", "codex", "cursor", "opencode"]
+  },
+  "providers": {
+    "claude": {
+      "signIn": "claude auth login",
+      "t3": "claudeAgent",
+      "limits": [
+        {
+          "names": ["seven_day_fable", "model:fable"],
+          "models": ["fable"]
+        }
+      ]
+    },
+    "codex": {"signIn": "codex login"},
+    "agy": {
+      "signIn": "agy login",
+      "t3": "antigravity",
+      "limits": [
+        {
+          "names": ["gemini-5h", "gemini_5h"],
+          "models": ["gemini"],
+          "hours": 5
+        },
+        {
+          "names": ["gemini-weekly", "gemini_weekly"],
+          "models": ["gemini"],
+          "hours": 168
+        },
+        {
+          "names": ["3p-5h", "claude_gpt_5h"],
+          "models": ["claude", "gpt"],
+          "hours": 5
+        },
+        {
+          "names": ["3p-weekly", "claude_gpt_weekly"],
+          "models": ["claude", "gpt"],
+          "hours": 168
+        }
+      ]
+    },
+    "zai": {
+      "signIn": "opencode auth login",
+      "limits": [
+        {
+          "names": ["mcp_month"],
+          "models": []
+        },
+        {
+          "names": ["five_hour"],
+          "hours": 5
+        }
+      ]
+    },
+    "cursor": {
+      "signIn": "cursor-agent login",
+      "limits": [
+        {
+          "names": ["apiPercentUsed", "api_usage"],
+          "exceptModels": ["composer"]
+        }
+      ]
+    }
+  },
+  "routes": {
+    "claude": "claude",
+    "gpt": "codex",
+    "gemini": "agy",
+    "glm": "opencode",
+    "cursor": "cursor-agent"
+  },
+  "tierRules": [
+    {"tier": "tiny", "min_confidence": 0.9, "when": "Tiny: at most about 20 changed lines in one or two files, such as a typo, a constant, or a one-function fix, and nothing touching a schema migration, concurrency, a public interface, or security-sensitive code (authentication, tokens, sessions, permissions, secrets, crypto)."},
+    {"tier": "implementer-routine", "when": "Routine: more than a tiny edit, but specified, in known files, with a contained blast radius and no migration, concurrency, or security-sensitive path."},
+    {"tier": "implementer-hard", "when": "Hard: many files or an unclear blast radius, a schema or data migration, concurrency, security-sensitive paths (authentication, tokens, sessions, permissions, secrets, crypto) of any size, or work that already failed once."}
+  ],
+  "reviewRules": [
+    {"review": "none", "min_confidence": 0.9, "when": "No review: the change touches only documents that record or explain (ADRs, a glossary, READMEs, research notes), or it is an edit to code that cannot change behavior (comments, formatting, typos in strings nothing parses)."},
+    {"review": "required", "when": "Review: the change touches anything a machine or an agent executes (source, scripts, tests, configuration, hooks, or instructions an agent follows as steps, such as skills, AGENTS.md, and run books) and can change behavior. A change that touches both documents and code counts as code."}
+  ],
+  "testRules": [
+    {"tests": "none", "min_confidence": 0.9, "when": "No testable behavior: the change edits only documents, instructions an agent reads (skills, AGENTS.md, run books), comments, or wording, so a test could only pin its text."},
+    {"tests": "required", "when": "Testable behavior: the change alters what a script, a hook, a program, or a configuration does, even when it also edits documents or instructions."}
+  ],
+  "roles": {
+    "implementer-hard": [
+      {"model": "gpt-6.2-sol", "effort": "medium", "family": "gpt", "quota": "codex"},
+      {"model": "claude-sonnet-5-6", "effort": "medium", "family": "claude", "quota": "claude"},
+      {"model": "claude-opus-5-6", "effort": "medium", "family": "claude", "quota": "claude"}
+    ],
+    "implementer-routine": [
+      {"model": "claude-sonnet-5-6", "effort": "low", "family": "claude", "quota": "claude"},
+      {"model": "composer-2.5", "family": "cursor", "quota": "cursor", "testsFirst": true},
+      {"model": "zai-coding-plan/glm-5.4", "effort": "high", "family": "glm", "quota": "zai", "testsFirst": true},
+      {"model": "gpt-6.2-sol", "effort": "low", "family": "gpt", "quota": "codex"}
+    ],
+    "reviewer": [
+      {"model": "gpt-6.2-sol", "effort": "low", "family": "gpt", "quota": "codex"},
+      {"model": "claude-opus-5-6", "effort": "medium", "family": "claude", "quota": "claude"},
+      {"model": "gemini-4-neon", "effort": "medium", "family": "gemini", "quota": "agy"},
+      {"model": "claude-sonnet-5-6", "effort": "medium", "family": "claude", "quota": "claude"},
+      {"model": "gpt-6-luna", "effort": "medium", "family": "gpt", "quota": "codex"}
+    ],
+    "scout": [
+      {"model": "claude-haiku-5-5", "effort": "low", "family": "claude", "quota": "claude"},
+      {"model": "gpt-6-luna", "effort": "low", "family": "gpt", "quota": "codex"},
+      {"model": "zai-coding-plan/glm-5.3-flash", "family": "glm", "quota": "zai"},
+      {"model": "gemini-4-hydrogen", "effort": "low", "family": "gemini", "quota": "agy"}
+    ],
+    "test-writer": [
+      {"model": "gpt-6-luna", "effort": "medium", "family": "gpt", "quota": "codex"},
+      {"model": "claude-sonnet-5-6", "effort": "medium", "family": "claude", "quota": "claude"},
+      {"model": "gemini-4-neon", "effort": "medium", "family": "gemini", "quota": "agy"},
+      {"model": "claude-opus-5-6", "effort": "medium", "family": "claude", "quota": "claude"}
+    ]
+  }
+}

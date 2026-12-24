@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Link this repo's global agent instructions, role table and skills into every installed harness.
+
+The skills are linked straight from this clone into ~/.agents/skills and, when that harness is installed,
+~/.claude/skills and ~/.gemini/config/skills. Also sets the global Git hooks path.
+
+Safe to re-run. Repairs stale symlinks; never overwrites a real file or folder.
+Run it from the stable clone (~/coding-rules), not from a git worktree, which
+may be deleted and would leave every harness with broken links.
+"""
+import argparse
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+INSTRUCTIONS = REPO / "instructions" / "AGENTS.md"
+ROLES = REPO / "roles.json"
+
+# harness name, directory that proves it is installed, instructions file it loads
+HARNESSES = [
+    ("claude", ".claude", ".claude/CLAUDE.md"),
+    ("codex", ".codex", ".codex/AGENTS.md"),
+    ("opencode", ".config/opencode", ".config/opencode/AGENTS.md"),
+    ("pi", ".pi/agent", ".pi/agent/AGENTS.md"),
+    ("agy", ".gemini", ".gemini/AGENTS.md"),
+]
+
+# skill link label, folder that proves the harness is installed ("" for every machine), skills folder it reads
+SKILL_PLACES = [
+    ("skill", "", ".agents/skills"),
+    ("claude skill", ".claude", ".claude/skills"),
+    ("agy skill", ".gemini", ".gemini/config/skills"),
+]
+
+HOOKS_LABEL = "git hooks"
+REFUSE_FILE = "refused: a real file is there; move it aside and re-run"
+
+
+def repo_skill_names():
+    skills_dir = REPO / "skills"
+    if not skills_dir.is_dir():
+        return []
+    return sorted(
+        p.name for p in skills_dir.iterdir()
+        if p.is_dir() and (p / "SKILL.md").is_file()
+    )
+
+
+def link(target, source, refusal):
+    """Point target at source, or return the given refusal when a real file or folder is in the way. Returns (status, ok)."""
+    if target.is_symlink():
+        # realpath, not Path.resolve(): that one raises on a link loop before Python 3.13.
+        if os.path.realpath(target) == os.path.realpath(source):
+            return "ok", True
+        old = target.readlink()
+        target.unlink()
+        target.symlink_to(source)
+        return f"repaired (was -> {old})", True
+    if target.exists():
+        return refusal, False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.symlink_to(source)
+    return "linked", True
+
+
+def is_linked_worktree(repo):
+    """True in a `git worktree add` checkout; false in a normal, submodule, or separate-git-dir clone."""
+    try:
+        out = subprocess.run(["git", "-C", str(repo), "rev-parse", "--absolute-git-dir", "--git-common-dir"],
+                             capture_output=True, text=True, check=True).stdout.split("\n")
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    git_dir, common = Path(out[0]), Path(out[1])
+    return git_dir.resolve() != (repo / common if not common.is_absolute() else common).resolve()
+
+
+def set_hooks_path():
+    """Point the global core.hooksPath at this repo's hooks unless it already points elsewhere. Returns (status, ok)."""
+    hooks = REPO / "hooks"
+    try:
+        current = subprocess.run(["git", "config", "--global", "--get", "core.hooksPath"], capture_output=True, text=True)
+        if current.returncode == 1:
+            subprocess.run(["git", "config", "--global", "core.hooksPath", str(hooks)], check=True)
+            return f"core.hooksPath -> {hooks}: set", True
+    except OSError:
+        return "skipped: git not found", True
+    except subprocess.CalledProcessError as e:
+        return f"refused: could not set the global core.hooksPath (git exited {e.returncode})", False
+    if current.returncode != 0:
+        return f"refused: could not read the global core.hooksPath: {current.stderr.strip()}", False
+    value = current.stdout.rstrip("\n")
+    if Path(os.path.expanduser(value)).resolve() == hooks.resolve():
+        return f"core.hooksPath -> {hooks}: ok", True
+    return f"skipped: global core.hooksPath is already {value}; unset it and re-run to use {hooks}", True
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--allow-worktree", action="store_true", help="link from a git worktree anyway (tests only)")
+    args = ap.parse_args()
+    if not args.allow_worktree and is_linked_worktree(REPO):
+        print(f"refused: {REPO} is a git worktree; run the copy in your stable clone, e.g. ~/coding-rules/bin/link-instructions",
+              file=sys.stderr)
+        return 2
+    home = Path.home()
+    all_ok = True
+    # label, folder that proves the harness is installed, link, what it points at, said when a real file or folder is in the way
+    jobs = [(name, home / marker, home / dest, INSTRUCTIONS, REFUSE_FILE) for name, marker, dest in HARNESSES]
+    jobs.append(("roles", home, home / ".agents" / "roles.json", ROLES, REFUSE_FILE))
+    for skill_name in repo_skill_names():
+        source = REPO / "skills" / skill_name
+        refusal = (f'refused: a real folder is there; if it is an old copy, '
+                   f'remove it with "npx skills remove {skill_name} -g" and re-run')
+        for label, marker, dest in SKILL_PLACES:
+            jobs.append((f"{label} {skill_name}", home / marker, home / dest / skill_name, source, refusal))
+    label_w = max(len(HOOKS_LABEL), max(len(name) for name, *_ in jobs))
+    for name, marker, target, source, refusal in jobs:
+        if not marker.is_dir():
+            print(f"{name:{label_w}} not installed, skipped")
+            continue
+        if not source.exists():
+            print(f"{name:{label_w}} skipped: not in this clone")
+            continue
+        status, ok = link(target, source, refusal)
+        all_ok &= ok
+        print(f"{name:{label_w}} {target}: {status}")
+    status, ok = set_hooks_path()
+    all_ok &= ok
+    print(f"{HOOKS_LABEL:{label_w}} {status}")
+    return 0 if all_ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,27 @@
+# coding-rules
+
+## Gate
+
+`uv run --no-project --python 3.9 --with-requirements requirements-dev.txt python -m unittest discover -s tests` is the whole gate (two to three minutes; no fast part). CI runs it on every PR and on pushes to `main`.
+
+## Generated files
+
+Edit `factory/` and run `uv run --no-project --python 3.9 --with-requirements requirements-dev.txt python bin/build-factory` to update `roles.json` or any file marked as generated. Never edit generated files by hand. The gate fails when they are out of date.
+
+## Stable clone
+
+Every harness on a machine reads the instructions, role table and skills through links into `~/coding-rules`. After you merge a PR here, run `git -C ~/coding-rules pull --ff-only`. That clone is only pulled, never edited. When you find local edits there, report them to the user; never stash or discard them.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues for auss/coding-rules, via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.

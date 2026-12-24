@@ -1,0 +1,10 @@
+# Packages for the gate only; the installed scripts need only python3.
+# Regenerate with: printf 'PyYAML\njsonschema\n' | uv pip compile --python-version 3.9 -
+# Linux and macOS must resolve the same versions; --python-platform checks the other one.
+attrs==26.1.0
+jsonschema==4.25.1
+jsonschema-specifications==2025.9.1
+PyYAML==6.0.3
+referencing==0.36.2
+rpds-py==0.27.1
+typing-extensions==4.16.0

@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Check commit messages, then chain the repository's own hook."""
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+# Claude is also a human first name: match it alone or with a product/version.
+AGENT_NAME = re.compile(r"\b(?:agent|anthropic|antigravity|chatgpt|codex|copilot|cursor|deepseek|gemini|grok|openai|opencode)\b|\bgpt|^claude(?:\s+(?:code|opus|sonnet|haiku|fable|[\d.]+))*$", re.I)
+AGENT_ADDRESS = re.compile(r"(?:noreply|no-reply|codex|cursoragent)@(?:anthropic\.com|openai\.com|cursor\.com|x\.ai|deepseek\.com)|(?:\d+\+)?(?:copilot|claude|codex|[^@]*\[bot\])@users\.noreply\.github\.com", re.I)
+CUT = " ------------------------ >8 ------------------------"
+# Characters git may pick for core.commentChar=auto, in its order.
+AUTO_COMMENT_CHARS = "#;@!$%^&|:"
+
+
+def git_config(*args):
+    result = subprocess.run(["git", "config", *args], capture_output=True, text=True)
+    return result.stdout if result.returncode == 0 else ""
+
+
+def comment_string(lines):
+    """The comment string git strips. commentChar and commentString are aliases: the last one set wins."""
+    entries = git_config("--get-regexp", r"^core\.comment(char|string)$").splitlines()
+    comment = entries[-1].split(" ", 1)[-1] if entries else "#"
+    if comment != "auto":
+        return comment
+    # git picks a character no message line starts with; its scissors line shows which.
+    return next((c for c in AUTO_COMMENT_CHARS if c + CUT in lines), "#")
+
+
+def message_lines(path):
+    """The lines git keeps: never the `commit -v` diff below the scissors line, and no comments unless cleanup keeps them."""
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    comment = comment_string(lines)
+    if comment + CUT in lines:
+        lines = lines[:lines.index(comment + CUT)]
+    if git_config("--get", "commit.cleanup").strip() in ("verbatim", "whitespace"):
+        return lines
+    return [line for line in lines if not line.startswith(comment)]
+
+
+def main():
+    lines = message_lines(sys.argv[1])
+    message = "\n".join(lines)
+    if "\u2014" in message:
+        print('commit-msg: em dash forbidden; use a plain dash "-" instead (git commit --no-verify bypasses this check)', file=sys.stderr)
+        return 1
+    for match in re.finditer(r"^\s*co-authored-by\s*:\s*(.*?)\s*<([^<>]+)>\s*$", message, re.I | re.M):
+        if AGENT_NAME.search(match[1]) or AGENT_ADDRESS.fullmatch(match[2].strip()):
+            print("commit-msg: agent co-author forbidden; remove the Co-Authored-By trailer (git commit --no-verify bypasses this check)", file=sys.stderr)
+            return 1
+    common = subprocess.run(["git", "rev-parse", "--git-common-dir"], capture_output=True, text=True).stdout.rstrip("\n")
+    hook = Path(common) / "hooks" / "commit-msg"
+    if common and hook.is_file() and os.access(hook, os.X_OK) and hook.resolve() != Path(__file__).resolve():
+        os.execv(str(hook), [str(hook), *sys.argv[1:]])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

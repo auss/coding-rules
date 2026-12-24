@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "effort": {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
+    "nonEmpty": {"type": "string", "pattern": "\\S"},
+    "limits": {
+      "type": "object",
+      "required": ["maxWorkers", "quotaFloor", "excludeFamilies", "effortCaps"],
+      "additionalProperties": false,
+      "properties": {
+        "maxWorkers": {"type": "integer", "minimum": 1},
+        "quotaFloor": {"type": "number", "minimum": 0, "maximum": 100},
+        "excludeFamilies": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/nonEmpty"}
+        },
+        "effortCaps": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/nonEmpty"},
+          "additionalProperties": {"$ref": "#/$defs/effort"}
+        }
+      }
+    },
+    "harnessEntry": {
+      "type": "object",
+      "required": ["family", "quota"],
+      "additionalProperties": false,
+      "properties": {
+        "family": {"$ref": "#/$defs/nonEmpty"},
+        "quota": {"$ref": "#/$defs/nonEmpty"}
+      }
+    },
+    "names": {"type": "array", "items": {"$ref": "#/$defs/nonEmpty"}},
+    "limitException": {
+      "type": "object",
+      "required": ["names"],
+      "additionalProperties": false,
+      "properties": {
+        "names": {"$ref": "#/$defs/names", "minItems": 1},
+        "models": {"$ref": "#/$defs/names"},
+        "exceptModels": {"$ref": "#/$defs/names"},
+        "hours": {"type": "number", "exclusiveMinimum": 0}
+      },
+      "not": {"required": ["models", "exceptModels"]},
+      "anyOf": [{"required": ["models"]}, {"required": ["exceptModels"]}, {"required": ["hours"]}]
+    },
+    "provider": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "t3": {"$ref": "#/$defs/nonEmpty"},
+        "noSource": {"const": true},
+        "signIn": {"$ref": "#/$defs/nonEmpty"},
+        "limits": {"type": "array", "items": {"$ref": "#/$defs/limitException"}}
+      },
+      "dependentSchemas": {"noSource": {"properties": {"t3": false, "limits": false, "signIn": false}}}
+    },
+    "factoryExtension": {
+      "type": "object",
+      "required": ["limits", "quotaSources", "providers", "harnesses"],
+      "additionalProperties": false,
+      "properties": {
+        "limits": {"$ref": "#/$defs/limits"},
+        "quotaSources": {
+          "type": "object",
+          "required": ["quota-axi", "t3"],
+          "additionalProperties": false,
+          "properties": {"quota-axi": {"$ref": "#/$defs/names"}, "t3": {"$ref": "#/$defs/names"}}
+        },
+        "providers": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/nonEmpty"},
+          "additionalProperties": {"$ref": "#/$defs/provider"}
+        },
+        "harnesses": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/nonEmpty"},
+          "additionalProperties": {"$ref": "#/$defs/harnessEntry"}
+        }
+      }
+    },
+    "candidateExtension": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "testsFirst": {"type": "boolean"},
+        "family": {"$ref": "#/$defs/nonEmpty"},
+        "quota": {"$ref": "#/$defs/nonEmpty"},
+        "route": {"$ref": "#/$defs/nonEmpty"}
+      }
+    },
+    "candidate": {
+      "type": "object",
+      "required": ["type", "model"],
+      "properties": {
+        "type": {"$ref": "#/$defs/nonEmpty"},
+        "model": {"$ref": "#/$defs/nonEmpty"},
+        "reasoningLevel": {"$ref": "#/$defs/effort"},
+        "x-coding-rules": {"$ref": "#/$defs/candidateExtension"}
+      }
+    },
+    "alternative": {
+      "$ref": "#/$defs/candidate",
+      "unevaluatedProperties": false
+    },
+    "workerExtension": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "alternatives": {"type": "array", "items": {"$ref": "#/$defs/alternative"}},
+        "startedBy": {"const": "owner"}
+      }
+    },
+    "rule": {
+      "$comment": "Only the keys. bin/build-factory checks the values with check_rules, as plan-workers does.",
+      "type": "object",
+      "properties": {"min_confidence": {}, "when": {}}
+    },
+    "stageExtension": {
+      "type": "object",
+      "required": ["rules"],
+      "additionalProperties": false,
+      "properties": {
+        "rules": {
+          "type": "object",
+          "required": ["tier", "review", "tests"],
+          "additionalProperties": false,
+          "properties": {
+            "tier": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/rule", "properties": {"tier": {}}, "unevaluatedProperties": false}
+            },
+            "review": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/rule", "properties": {"review": {}}, "unevaluatedProperties": false}
+            },
+            "tests": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/rule", "properties": {"tests": {}}, "unevaluatedProperties": false}
+            }
+          }
+        }
+      }
+    },
+    "blueprintExtension": {
+      "type": "object",
+      "required": ["skill"],
+      "additionalProperties": false,
+      "properties": {
+        "skill": {
+          "type": "object",
+          "required": ["name", "description"],
+          "additionalProperties": false,
+          "properties": {
+            "name": {"type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*(?![\\s\\S])"},
+            "description": {
+              "$ref": "#/$defs/nonEmpty",
+              "maxLength": 1024,
+              "not": {"pattern": "[\\r\\n\\u0085\\u2028\\u2029]"}
+            }
+          }
+        }
+      }
+    },
+    "factory": {
+      "required": ["blueprint", "x-coding-rules"],
+      "properties": {
+        "x-coding-rules": {"$ref": "#/$defs/factoryExtension"},
+        "blueprint": {
+          "required": ["x-coding-rules"],
+          "properties": {
+            "x-coding-rules": {"$ref": "#/$defs/blueprintExtension"},
+            "stages": {
+              "additionalProperties": {
+                "properties": {"x-coding-rules": {"$ref": "#/$defs/stageExtension"}}
+              }
+            }
+          }
+        }
+      }
+    },
+    "worker": {
+      "required": ["harness"],
+      "properties": {
+        "harness": {"$ref": "#/$defs/candidate"},
+        "x-coding-rules": {"$ref": "#/$defs/workerExtension"}
+      }
+    }
+  }
+}
