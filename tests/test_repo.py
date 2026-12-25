@@ -126,6 +126,13 @@ class Repo(unittest.TestCase):
                 if "effort" in c:
                     self.assertIn(c["effort"], EFFORTS, f"{role}: {c['model']}")
 
+    def test_role_table_excludes_sonnet_from_hard_and_sonnet_or_luna_from_reviewer(self):
+        table = json.loads((REPO / "roles.json").read_text())
+        for role, banned in {"implementer-hard": ["sonnet"], "reviewer": ["sonnet", "luna"]}.items():
+            for c in table["roles"][role]:
+                for name in banned:
+                    self.assertNotIn(name, c["model"].lower(), f"{role}: the owner ruled out {name} (ADR 0019)")
+
     def test_every_skill_is_named_after_its_directory(self):
         skills = sorted((REPO / "skills").glob("*/SKILL.md"))
         self.assertTrue(skills)

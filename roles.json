@@ -99,11 +99,10 @@
   "roles": {
     "implementer-hard": [
       {"model": "gpt-6.2-sol", "effort": "medium", "family": "gpt", "quota": "codex"},
-      {"model": "claude-sonnet-5-6", "effort": "medium", "family": "claude", "quota": "claude"},
       {"model": "claude-opus-5-6", "effort": "medium", "family": "claude", "quota": "claude"}
     ],
     "implementer-routine": [
-      {"model": "claude-sonnet-5-6", "effort": "low", "family": "claude", "quota": "claude"},
+      {"model": "claude-sonnet-5-6", "effort": "medium", "family": "claude", "quota": "claude"},
       {"model": "composer-2.5", "family": "cursor", "quota": "cursor", "testsFirst": true},
       {"model": "zai-coding-plan/glm-5.4", "effort": "high", "family": "glm", "quota": "zai", "testsFirst": true},
       {"model": "gpt-6.2-sol", "effort": "low", "family": "gpt", "quota": "codex"}
@@ -111,9 +110,7 @@
     "reviewer": [
       {"model": "gpt-6.2-sol", "effort": "low", "family": "gpt", "quota": "codex"},
       {"model": "claude-opus-5-6", "effort": "medium", "family": "claude", "quota": "claude"},
-      {"model": "gemini-4-neon", "effort": "medium", "family": "gemini", "quota": "agy"},
-      {"model": "claude-sonnet-5-6", "effort": "medium", "family": "claude", "quota": "claude"},
-      {"model": "gpt-6-luna", "effort": "medium", "family": "gpt", "quota": "codex"}
+      {"model": "gemini-4-neon", "effort": "medium", "family": "gemini", "quota": "agy"}
     ],
     "scout": [
       {"model": "claude-haiku-5-5", "effort": "low", "family": "claude", "quota": "claude"},
