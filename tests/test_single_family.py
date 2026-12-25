@@ -229,7 +229,7 @@ class SingleFamilyTests(unittest.TestCase):
         plan_s = json.loads(out_scout.stdout)
         self.assertFalse(any(n.startswith("reviewer:") for n in plan_s["notes"]), plan_s["notes"])
 
-    def test_r3_single_family_no_reviewer_requested_names_the_other_model_that_will_review(self):
+    def test_r3_single_family_no_reviewer_requested_names_fresh_session_that_will_review(self):
         out = self.run_plan(
             "--author-model", "gpt-6.2-sol", "implementer-routine",
             roles=REPO_ROLES, machine={"families": ["gpt"]}, quota_data=quota(codex=50),
@@ -238,7 +238,22 @@ class SingleFamilyTests(unittest.TestCase):
         plan = json.loads(out.stdout)
         self.assertEqual([(w["role"], w["model"]) for w in plan["workers"]],
                          [("implementer-routine", "gpt-6.2-sol")])
-        self.assertIn("reviewer: no cross-family review, only gpt is allowed here; gpt-6-luna reviews instead",
+        self.assertIn(
+            "reviewer: no cross-family review, only gpt is allowed here; "
+            "every reviewer model wrote part of the change, so a fresh gpt-6.2-sol session reviews",
+            plan["notes"],
+        )
+
+    def test_r3_single_family_no_reviewer_requested_names_the_other_model_that_will_review(self):
+        out = self.run_plan(
+            "--author-model", "claude-sonnet-5-6", "implementer-routine",
+            roles=REPO_ROLES, machine={"families": ["claude"]}, quota_data=quota(claude=50),
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        plan = json.loads(out.stdout)
+        self.assertEqual([(w["role"], w["model"]) for w in plan["workers"]],
+                         [("implementer-routine", "claude-sonnet-5-6")])
+        self.assertIn("reviewer: no cross-family review, only claude is allowed here; claude-opus-5-6 reviews instead",
                       plan["notes"])
 
     def test_tests_first_note_does_not_ask_for_another_family_when_one_is_allowed(self):
@@ -443,7 +458,7 @@ class SingleFamilyTests(unittest.TestCase):
         self.assertEqual(
             [(w["role"], w["model"], w["effort"]) for w in plan_claude["workers"]],
             [
-                ("implementer-routine", "claude-sonnet-5-6", "low"),
+                ("implementer-routine", "claude-sonnet-5-6", "medium"),
                 ("test-writer", "claude-opus-5-6", "medium"),
                 ("reviewer", "claude-opus-5-6", "medium"),
             ],
