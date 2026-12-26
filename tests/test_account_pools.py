@@ -1,4 +1,6 @@
-"""Account pools: the accounts behind CLIProxyAPI (CPA), planned with plan-workers and review-change as commands."""
+"""Account pools: all logins of one provider, direct or behind CLIProxyAPI (CPA), planned with plan-workers and
+review-change as commands."""
+import hashlib
 import json
 import subprocess
 import sys
@@ -23,7 +25,7 @@ ONLY_CLAUDE = ("--exclude-model", "gpt-6.2-sol", "implementer-hard")
 def pool_row(driver, person, *windows, key=KEY, checked_at=NOW, **extra):
     """T3's row for one account in the CPA. Half of the week is left at `checked_at`, so 80% left is a gap of 1.2."""
     return t3_row(driver, f"{key}:SECRET-{person}@example.com:SECRET-workspace", *windows, checked_at=checked_at,
-                  **{"sourceLabel": "SECRET-label", **extra})
+                  **{"sourceLabel": "SECRET-label", "email": f"SECRET-{person}@example.com", **extra})
 
 
 def codex_row(person, left, **extra):
@@ -35,17 +37,17 @@ def claude_row(person, left, *more, **extra):
     return pool_row("claudeAgent", person, window("seven_day", left), *more, **extra)
 
 
-def reason(code, detail=None):
-    return {"source": "T3", "code": code, "detail": detail}
+def direct_row(name, left, driver="codex", limit="secondary", checked_at=NOW, **extra):
+    """T3's row for the login of one of its own instances."""
+    return t3_row(driver, name, window(limit, left), checked_at=checked_at,
+                  **{"email": f"SECRET-{name}@example.com", **extra})
 
 
-class AccountPoolTests(T3Harness):
-    def setUp(self):
-        super().setUp()
-        self.sources({KEY: CPA})
-        self.codex_config(f'openai_base_url = "{CPA}/v1"\n')
-        self.claude_config({"env": {"ANTHROPIC_BASE_URL": CPA}})
+def reason(code, detail=None, **extra):
+    return {"source": "T3", "code": code, "detail": detail, **extra}
 
+
+class PoolHarness(T3Harness):
     # --- Fixtures ---
 
     def write_t3(self, **changes):
@@ -90,6 +92,34 @@ class AccountPoolTests(T3Harness):
 
     def codex(self, **kwargs):
         return self.only(*ONLY_CODEX, **kwargs)
+
+    def repo(self):
+        install_fake_clis(self.bin)
+        install_fake_skill(self.home)
+        self.record = self.root / "record"
+        self.record.mkdir()
+        self.extra_env["FAKE_RECORD"] = str(self.record)
+        repo = self.root / "repo"
+        subprocess.run([*GIT, "init", "-q", str(repo)], check=True)
+        (repo / "app.py").write_text("x = 1\n")
+        subprocess.run([*GIT, "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+        (self.root / "spec.md").write_text("# Spec\nChange x to 2.\n")
+        (self.root / "roles.json").write_text(json.dumps(self.base_table()))
+        return repo
+
+    def review(self, repo, *args):
+        return subprocess.run(
+            [sys.executable, str(REVIEW_SCRIPT), "--roles", str(self.root / "roles.json"), "--settings",
+             str(self.settings), "--spec", str(self.root / "spec.md"), "--author-model", "claude-opus-5-6", *args],
+            cwd=repo, capture_output=True, text=True, env=self.env())
+
+
+class AccountPoolTests(PoolHarness):
+    def setUp(self):
+        super().setUp()
+        self.sources({KEY: CPA})
+        self.codex_config(f'openai_base_url = "{CPA}/v1"\n')
+        self.claude_config({"env": {"ANTHROPIC_BASE_URL": CPA}})
 
     def assert_unknown(self, reasons, action, **counts):
         worker, entry = self.codex()
@@ -339,19 +369,20 @@ class AccountPoolTests(T3Harness):
                          ("codex-pool", "codex_b", "codex_b", 80))
         self.assertIn("via codex, codex-pool, account codex_b  (quota 80%", self.plan(*ONLY_CODEX, fmt="text"))
         self.assertFalse([call for call in self.calls() if "--profile-only" in call["argv"]])
-        worker, _ = self.only("--exclude-account", "codex-pool", *ONLY_CODEX)
+        worker, _ = self.only("--exclude-account", "codex_b", *ONLY_CODEX)
         self.assertNotIn("pool", worker)
         self.assertEqual(worker["quotaRemaining"], 20)
+        self.assertEqual(self.plan("--exclude-account", "codex-pool", *ONLY_CODEX)["workers"], [])
         # T3's row of the direct main login counts for that login.
         self.t3(codex_row("a", 40), t3_row("codex", "codex", window("secondary", 90)))
         worker, _ = self.codex()
-        self.assertEqual((worker["quotaRemaining"], "pool" in worker, "account" in worker), (90, False, False))
+        self.assertEqual((worker["quotaRemaining"], worker["pool"], "account" in worker), (90, "codex-pool", False))
 
     def test_only_the_main_login_is_behind_the_cpa(self):
         self.two_codex(extra=None)
         self.t3(codex_row("a", 40), t3_row("codex", "codex_b", window("secondary", 90)))
         worker, _ = self.codex()
-        self.assertEqual((worker["account"], worker["quotaRemaining"], "pool" in worker), ("codex_b", 90, False))
+        self.assertEqual((worker["account"], worker["quotaRemaining"], worker["pool"]), ("codex_b", 90, "codex-pool"))
         worker, _ = self.only("--exclude-account", "codex_b", *ONLY_CODEX)
         self.assertEqual((worker["pool"], worker["quotaRemaining"], "account" in worker), ("codex-pool", 40, False))
         # The direct account that T3 does not cover is still read with quota-axi.
@@ -367,19 +398,19 @@ class AccountPoolTests(T3Harness):
         self.settings.unlink()
         self.assertEqual(self.codex()[1]["reasons"], [reason("cpa_not_a_source")])
 
-    def test_two_cpas_of_one_provider_are_named_with_their_host(self):
+    def test_two_cpas_of_one_provider_are_one_pool(self):
         self.two_codex(extra="https://two.example.com")
         self.sources({KEY: CPA, "two": "https://two.example.com"})
         self.t3(codex_row("a", 40), codex_row("b", 80, key="two"), claude_row("a", 10))
         worker, _ = self.codex()
-        self.assertEqual((worker["pool"], worker["account"]), ("codex-pool-two.example.com", "codex_b"))
-        worker, _ = self.only("--exclude-account", "codex-pool-two.example.com", *ONLY_CODEX)
-        self.assertEqual((worker["pool"], "account" in worker), ("codex-pool-cpa.example.com", False))
+        self.assertEqual((worker["pool"], worker["account"], worker["spendPriority"]), ("codex-pool", "codex_b", 0.4))
+        worker, _ = self.only("--exclude-account", "codex_b", *ONLY_CODEX)
+        self.assertEqual((worker["pool"], worker["quotaRemaining"], "account" in worker), ("codex-pool", 40, False))
         self.assertEqual(self.only(*ONLY_CLAUDE)[0]["pool"], "claude-pool")
         # On one host, the port tells them apart.
         self.two_codex(main="http://localhost:8317", extra="http://localhost:8318")
-        self.assertEqual({entry["pool"] for entry in self.plan(*ONLY_CODEX)["unknownQuota"]},
-                         {"codex-pool-localhost:8317", "codex-pool-localhost:8318"})
+        self.assertEqual(self.codex()[1]["reasons"], [reason("cpa_not_a_source", login="codex"),
+                                                      reason("cpa_not_a_source", login="codex_b")])
 
     # --- Excluding ---
 
@@ -498,26 +529,6 @@ class AccountPoolTests(T3Harness):
 
     # --- review-change, launch-worker and secrets ---
 
-    def repo(self):
-        install_fake_clis(self.bin)
-        install_fake_skill(self.home)
-        self.record = self.root / "record"
-        self.record.mkdir()
-        self.extra_env["FAKE_RECORD"] = str(self.record)
-        repo = self.root / "repo"
-        subprocess.run([*GIT, "init", "-q", str(repo)], check=True)
-        (repo / "app.py").write_text("x = 1\n")
-        subprocess.run([*GIT, "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "init"], check=True)
-        (self.root / "spec.md").write_text("# Spec\nChange x to 2.\n")
-        (self.root / "roles.json").write_text(json.dumps(self.base_table()))
-        return repo
-
-    def review(self, repo, *args):
-        return subprocess.run(
-            [sys.executable, str(REVIEW_SCRIPT), "--roles", str(self.root / "roles.json"), "--settings",
-             str(self.settings), "--spec", str(self.root / "spec.md"), "--author-model", "claude-opus-5-6", *args],
-            cwd=repo, capture_output=True, text=True, env=self.env())
-
     def test_review_change_names_excludes_and_explains_the_pool(self):
         repo = self.repo()
         self.t3(codex_row("a", 80), codex_row("b", 80, checked_at=OLD))
@@ -604,6 +615,259 @@ class AccountPoolTests(T3Harness):
             for text in texts:
                 for marker in ("SECRET", "@", "cpa.example.com"):
                     self.assertNotIn(marker, text, label)
+
+
+class ProviderPoolTests(PoolHarness):
+    """Several logins of one provider, all of them direct unless a test says otherwise."""
+
+    NAMES = ("codex", "codex_b", "codex_c")
+
+    def setUp(self):
+        super().setUp()
+        self.logins(*self.NAMES)
+
+    def logins(self, *names, driver="codex"):
+        """T3 instances of one driver; the first one is the main login."""
+        main, *extra = names
+        self.instances({main: {"driver": driver}, **{
+            name: {"driver": driver, "config": {"homePath": f"~/.{name}"}} for name in extra}})
+        for name in extra:
+            (self.home / f".{name}").mkdir(exist_ok=True)
+
+    def scouts_table(self):
+        """Every role that these tests use can only be done by a Codex model."""
+        table = self.base_table()
+        for role, model in (("implementer-hard", "gpt-6.2-sol"), ("scout", "gpt-6-luna")):
+            table["roles"][role] = [{"model": model, "effort": "low", "family": "gpt", "quota": "codex"}]
+        return table
+
+    def starts(self, *args):
+        """The login that each of three Codex workers starts on, None for the main one."""
+        plan = self.plan(*args, "implementer-hard", "scout", "scout", roles=self.scouts_table())
+        return [worker.get("account") for worker in plan["workers"]]
+
+    # --- One candidate ---
+
+    def test_all_logins_of_a_provider_are_one_candidate(self):
+        models = {"codex": ONLY_CODEX, "claude": ONLY_CLAUDE,
+                  "agy": ("--exclude-model", "glm-5.3-flash", "scout")}
+        for provider, driver, limit in (("codex", "codex", "secondary"), ("claude", "claudeAgent", "seven_day"),
+                                        ("agy", "antigravity", "gemini-weekly")):
+            with self.subTest(provider=provider):
+                names = [f"{provider}_{n}" for n in range(4)]
+                self.logins(*names, driver=driver)
+                for name in names if provider == "agy" else ():
+                    folder = self.settings.parent / "providers/antigravity" / hashlib.sha256(
+                        name.encode()).hexdigest() / "antigravity-acp"
+                    folder.mkdir(parents=True)
+                    (folder / "antigravity-oauth-token").write_text(f"SECRET-{name}")
+                self.t3(*(direct_row(name, left, driver, limit) for name, left in zip(names, (60, 80, 0, 40))))
+                plan = self.plan(*models[provider])
+                [worker] = plan["workers"]
+                # The mean of 0.4, 1.2 and -0.4: the spent login is left out.
+                self.assertEqual((worker["pool"], worker["spendPriority"], worker["quotaRemaining"]),
+                                 (f"{provider}-pool", 0.4, 80))
+                self.assertEqual((worker["account"], worker["t3Instance"]), (names[1],) * 2)
+                self.assertEqual(plan["unknownQuota"], [])
+                self.assertNotIn("left out", json.dumps(plan["notes"]))
+                self.assertIn(f"{provider}-pool, account {names[1]}  (quota 80%, spend priority 0.4)",
+                              self.plan(*models[provider], fmt="text"))
+
+    def test_spent_or_failing_login_never_pushes_the_pool_out(self):
+        self.logins("codex", "codex_b")
+        for left in (0, 5):
+            with self.subTest(left=left):
+                self.t3(direct_row("codex", left), direct_row("codex_b", 60))
+                plan = self.plan(*ONLY_CODEX)
+                [worker] = plan["workers"]
+                self.assertEqual((worker["pool"], worker["account"], worker["quotaRemaining"]),
+                                 ("codex-pool", "codex_b", 60))
+                self.assertEqual((worker["capacityCheck"], plan["notes"]), ({"passed": True, "failed": []}, []))
+
+    def test_pool_with_only_spent_logins_is_left_out_with_one_note(self):
+        self.t3(*(direct_row(name, 0) for name in self.NAMES))
+        plan = self.plan("implementer-hard")
+        self.assertEqual(plan["workers"][0]["model"], "claude-sonnet-5-6")
+        self.assertEqual([note for note in plan["notes"] if "gpt-6.2-sol" in note], [
+            "implementer-hard: gpt-6.2-sol on codex-pool is left out: a limit of every account is at 0%"])
+
+    def test_single_direct_login_has_no_pool(self):
+        self.logins("codex")
+        self.t3(direct_row("codex", 80))
+        worker, _ = self.codex()
+        self.assertEqual(worker["quotaRemaining"], 80)
+        for key in ("pool", "account"):
+            self.assertNotIn(key, worker)
+
+    def test_start_login_is_chosen_for_each_model(self):
+        # codex is spent for Luna only, and codex_b for Sol only.
+        table = self.scouts_table()
+        table["providers"]["codex"] = {"limits": [{"names": ["sol"], "models": ["sol"]},
+                                                  {"names": ["luna"], "models": ["luna"]}]}
+        self.logins("codex", "codex_b")
+        self.t3(t3_row("codex", "codex", window("sol", 80), window("luna", 0), checked_at=NOW, email="SECRET-1"),
+                t3_row("codex", "codex_b", window("sol", 0), window("luna", 60), checked_at=NOW, email="SECRET-2"))
+        plan = self.plan("implementer-hard", "scout", roles=table)
+        self.assertEqual([(w.get("pool"), w.get("account"), w["quotaRemaining"]) for w in plan["workers"]],
+                         [("codex-pool", None, 80), ("codex-pool", "codex_b", 60)])
+
+    # --- Logins that cannot be read ---
+
+    def test_unreadable_login_is_counted_and_keeps_its_action(self):
+        self.t3(direct_row("codex", 80), direct_row("codex_b", 60), direct_row("codex_c", 5, checked_at=OLD))
+        self.axi_profile(".codex_c", raw_row("codex", status="auth_required"))
+        worker, entry = self.codex()
+        self.assertEqual((worker["quotaRemaining"], worker["spendPriority"]), (80, 0.8))
+        self.assertEqual(entry, {
+            "provider": "codex", "pool": "codex-pool", "accounts": 3, "accountsRead": 2,
+            "candidateFor": ["implementer-hard"], "chosenFor": ["implementer-hard"],
+            "reasons": [reason("old_number", "3 hours old", login="codex_c"), {**SIGN_IN, "login": "codex_c"}],
+            "action": USAGE_PAGE})
+        self.assertIn("    codex-pool (chosen: implementer-hard): 1 of 3 accounts could not be read; codex_c: T3's "
+                      f"number is 3 hours old; quota-axi: sign-in required. {USAGE_PAGE}\n",
+                      self.plan(*ONLY_CODEX, fmt="text"))
+
+    def test_every_unreadable_login_gets_its_action(self):
+        (self.bin / "t3").unlink()
+        self.axi(axi_row("codex", 80))
+        for name in self.NAMES[1:]:
+            self.axi_profile(f".{name}", raw_row("codex", status="auth_required"))
+        entry = self.codex()[1]
+        self.assertEqual((entry["accounts"], entry["accountsRead"]), (3, 1))
+        self.assertEqual(entry["action"], " ".join(
+            f"Run `CODEX_HOME={self.home / f'.{name}'} codex login`, then plan again." for name in self.NAMES[1:]))
+
+    def test_spent_logins_beside_an_unreadable_one_start_on_that_one(self):
+        self.t3(direct_row("codex", 0), direct_row("codex_b", 0))
+        self.axi_profile(".codex_c", raw_row("codex", status="rate_limited"))
+        worker, entry = self.codex()
+        self.assertEqual((worker["quotaRemaining"], worker["account"], entry["accountsRead"]), (None, "codex_c", 2))
+
+    # --- Spreading ---
+
+    def test_workers_are_spread_over_the_logins_that_pass(self):
+        self.t3(*(direct_row(name, left) for name, left in zip(self.NAMES, (60, 80, 70))))
+        self.assertEqual(self.starts(), ["codex_b", "codex_c", None])
+        self.t3(*(direct_row(name, left) for name, left in zip(self.NAMES, (5, 80, 70))))
+        self.assertEqual(self.starts(), ["codex_b", "codex_c", "codex_b"])
+        # The main login is the best one, and the plan names no account for it.
+        self.t3(*(direct_row(name, left) for name, left in zip(self.NAMES, (90, 80, 70))))
+        self.assertEqual(self.starts(), [None, "codex_b", "codex_c"])
+        # One spent login, one that fails the check, and one that passes.
+        self.t3(*(direct_row(name, left) for name, left in zip(self.NAMES, (0, 80, 5))))
+        self.assertEqual(self.starts(), ["codex_b"] * 3)
+
+    # --- Excluding ---
+
+    def test_excluding_a_login_keeps_the_rest_and_excluding_the_pool_drops_the_provider(self):
+        self.t3(*(direct_row(name, left) for name, left in zip(self.NAMES, (60, 80, 70))))
+        worker, _ = self.only("--exclude-account", "codex_b", *ONLY_CODEX)
+        self.assertEqual((worker["pool"], worker["account"], worker["quotaRemaining"], worker["spendPriority"]),
+                         ("codex-pool", "codex_c", 70, 0.6))
+        # The main login goes by its instance's name, or by a name that the plan's reader always knows.
+        self.t3(*(direct_row(name, left) for name, left in zip(self.NAMES, (90, 80, 70))))
+        worker, _ = self.codex()
+        self.assertEqual((worker["quotaRemaining"], "account" in worker, "t3Instance" in worker), (90, False, False))
+        for name in ("codex", "codex-main"):
+            self.assertEqual(self.only("--exclude-account", name, *ONLY_CODEX)[0]["account"], "codex_b")
+        self.assertEqual(self.plan("--exclude-account", "codex-pool", *ONLY_CODEX)["workers"], [])
+        # Also when one login is left, which is no pool.
+        self.assertEqual(self.plan("--exclude-account", "codex", "--exclude-account", "codex_b", "--exclude-account",
+                                   "codex-pool", *ONLY_CODEX)["workers"], [])
+
+    def test_main_login_that_is_no_t3_instance_can_be_excluded_too(self):
+        self.instances({"codex_b": {"driver": "codex", "config": {"homePath": "~/.codex_b"}}})
+        self.axi(axi_row("codex", 90))
+        self.t3(direct_row("codex_b", 60))
+        worker, _ = self.codex()
+        self.assertEqual((worker["pool"], "account" in worker), ("codex-pool", False))
+        worker, _ = self.only("--exclude-account", "codex-main", *ONLY_CODEX)
+        self.assertEqual((worker["account"], "pool" in worker), ("codex_b", False))
+
+    # --- Direct logins beside a CPA ---
+
+    def mixed(self):
+        """The main login is direct, and codex_b uses the CPA."""
+        self.two_codex(main=None)
+        self.sources({KEY: CPA})
+
+    def test_cpa_login_and_a_direct_login_are_one_pool(self):
+        self.mixed()
+        self.t3(direct_row("codex", 60), codex_row("a", 80), codex_row("b", 60), codex_row("c", 0))
+        worker, entry = self.codex()
+        self.assertEqual((worker["pool"], worker["spendPriority"], worker["quotaRemaining"], entry),
+                         ("codex-pool", 0.6667, 80, None))
+        # The CPA login is rated on its own accounts, 0.8, and the direct one is at 0.4.
+        self.assertEqual(worker["account"], "codex_b")
+        self.t3(direct_row("codex", 75), codex_row("a", 80), codex_row("b", 60))
+        self.assertEqual(self.codex()[0].get("account"), None)
+        self.t3(direct_row("codex", 0), codex_row("a", 60))
+        self.assertEqual(self.codex()[0]["account"], "codex_b")
+        self.t3(direct_row("codex", 60), codex_row("a", 0))
+        self.assertEqual(self.codex()[0].get("account"), None)
+        self.assertEqual(self.plan("--exclude-account", "codex", *ONLY_CODEX)["workers"], [])
+
+    def test_cpa_that_cannot_be_read_beside_a_direct_login(self):
+        self.mixed()
+        self.sources({})
+        self.t3(direct_row("codex", 80))
+        worker, entry = self.codex()
+        self.assertEqual((worker.get("account"), worker["quotaRemaining"]), (None, 80))
+        self.assertEqual((entry["reasons"], entry["action"]), (
+            [reason("cpa_not_a_source", login="codex_b")], "Add it as a source in T3, then plan again."))
+        # Its accounts are not known to be spent, so neither is the pool.
+        self.t3(direct_row("codex", 0))
+        worker, _ = self.codex()
+        self.assertEqual((worker["account"], worker["quotaRemaining"]), ("codex_b", None))
+
+    def test_partly_readable_cpa_beside_a_direct_login(self):
+        self.mixed()
+        self.t3(direct_row("codex", 80), codex_row("a", 60), codex_row("b", 60, checked_at=OLD))
+        worker, entry = self.codex()
+        self.assertEqual((worker["quotaRemaining"], worker["spendPriority"]), (80, 0.8))
+        self.assertEqual((entry["accounts"], entry["accountsRead"], entry["reasons"], entry["action"]), (
+            3, 2, [reason("account_not_readable", "1 of 2 accounts", login="codex_b")], SIGN_IN_ACTION))
+
+    def test_login_that_is_also_in_the_cpa_counts_once(self):
+        self.mixed()
+        same = {"email": EMAIL}
+        self.t3(direct_row("codex", 80, **same), codex_row("a", 80, **same), codex_row("b", 40))
+        self.assertEqual(self.codex()[0]["spendPriority"], 0.4)
+
+    # --- A quota file ---
+
+    def test_quota_file_with_several_logins_follows_the_same_rules(self):
+        def file(**left):
+            return {"providers": [{"provider": "codex", "account": name, "readAt": NOW, "limits": [] if value is None
+                                   else [{"name": "weekly", "left": value, "resetsAt": "2026-12-28T00:00:00.000Z",
+                                          "seconds": 604800}]} for name, value in left.items()]}
+
+        worker, entry = self.codex(quota_data=file(codex=0, codex_b=80, codex_c=60, codex_d=None))
+        self.assertEqual((worker["pool"], worker["account"], worker["quotaRemaining"], worker["spendPriority"]),
+                         ("codex-pool", "codex_b", 80, 0.8))
+        self.assertEqual((entry["accounts"], entry["accountsRead"]), (4, 3))
+        plan = self.plan("--exclude-account", "codex_b", *ONLY_CODEX, quota_data=file(codex=0, codex_b=80, codex_c=60))
+        self.assertEqual((plan["workers"][0]["account"], plan["notes"]), ("codex_c", []))
+        plan = self.plan("--exclude-account", "codex-pool", *ONLY_CODEX, quota_data=file(codex=70, codex_b=80))
+        self.assertEqual(plan["workers"], [])
+
+    # --- review-change ---
+
+    def test_review_starts_on_the_chosen_login_and_another_after_excluding_it(self):
+        repo = self.repo()
+        for name in self.NAMES[1:]:
+            (self.home / f".{name}/signed-in").touch()
+        self.t3(*(direct_row(name, left) for name, left in zip(self.NAMES, (0, 80, 60))))
+        for args, name in (((), "codex_b"), (("--exclude-account", "codex_b"), "codex_c")):
+            with self.subTest(name=name):
+                out = self.review(repo, *args)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn(f"via codex, codex-pool, account {name} (quota", out.stdout)
+                self.assertNotIn("left out", out.stdout)
+                started = json.loads((self.record / "codex.json").read_text())
+                self.assertEqual(started["CODEX_HOME"], str(self.home / f".{name}"))
+        self.t3(*(direct_row(name, left) for name, left in zip(self.NAMES, (90, 80, 60))))
+        self.assertIn("via codex, codex-pool (quota 90%)", self.review(repo).stdout)
 
 
 if __name__ == "__main__":

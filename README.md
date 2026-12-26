@@ -87,7 +87,7 @@ Steps for the agent:
 `plan-workers` reads the raw limits of every provider in the role table (percentage left, reset time, length) and calculates its own spend priority and capacity check from them. It asks T3 (`t3 usage limits`, at most 30 seconds) and `quota-axi` at the same time and takes the first valid number for each account: T3's, then quota-axi's. T3's number is valid when:
 
 - it is at most 30 minutes old, and no limit that counts has reset since;
-- it belongs to the login the worker will use: a T3 instance of its own or, for a login behind CLIProxyAPI, an account of its [account pool](#account-pools);
+- it belongs to the login the worker will use: a T3 instance of its own or, for a login behind CLIProxyAPI, an account of that proxy;
 - for Cursor, it holds Cursor's own limits. T3 can show a proxy's Grok quota in the same place.
 
 T3 refreshes its numbers only while someone uses it, and the scripts never force it. The terminal's own agy login is read from quota-axi only. Without T3, quota-axi alone is used. The scripts ignore quota-axi's `spendPriority`, scopes, and runway.
@@ -113,7 +113,7 @@ An unknown quota never stops a plan and asks nothing extra. The plan explains it
     zai (not chosen): quota-axi: failed (rate limited). Plan again later.
 ```
 
-It gives one reason for each source that was tried, and one action: T3's when T3 answered, otherwise quota-axi's. An account pool is listed by its name, also when it has a number but some of its accounts could not be read. When T3 shows only a proxy's quota for Cursor, quota-axi's action counts too. Anything the scripts do not recognize counts as a failed source, and the sources' own text is never printed, because it can hold an email. A provider that no source can read is listed only when it is chosen. In the plan's JSON the block is `unknownQuota`, with fixed reason codes (`sign_in_required`, `source_failed`, `old_number`, `login_not_matched`, `login_not_found`, `no_source`, and [those of account pools](#account-pools)). `review-change` prints the block for its reviewer.
+It gives one reason for each source that was tried, and one action: T3's when T3 answered, otherwise quota-axi's. An [account pool](#account-pools) is listed by its name, also when it has a number but some of its accounts could not be read. It then says how many, and gives the reasons and the action for each such login. When T3 shows only a proxy's quota for Cursor, quota-axi's action counts too. Anything the scripts do not recognize counts as a failed source, and the sources' own text is never printed, because it can hold an email. A provider that no source can read is listed only when it is chosen. In the plan's JSON the block is `unknownQuota`, with fixed reason codes (`sign_in_required`, `source_failed`, `old_number`, `login_not_matched`, `login_not_found`, `no_source`, and [those of logins behind CLIProxyAPI](#logins-behind-cliproxyapi)). `review-change` prints the block for its reviewer.
 
 To add or remove a provider, edit `factory/` and run `bin/build-factory`. It refuses a `quota` name that neither quota-axi nor T3 knows (`quotaSources` lists the names), unless the provider is marked `noSource: true`; its quota is then always unknown. A provider that quota-axi can read also needs `signIn`, the command the plan names when its login has expired.
 
@@ -125,30 +125,37 @@ The hooks apply globally to every repository on the machine via `core.hooksPath`
 
 ## Accounts
 
-Accounts come from T3's settings (`~/.t3/userdata/settings.json`), not from `roles.json`. To add a second login, add a T3 provider instance with its own `CODEX_HOME` or `CLAUDE_CONFIG_DIR` folder. `plan-workers` ranks every account like any other candidate.
+Accounts come from T3's settings (`~/.t3/userdata/settings.json`), not from `roles.json`. To add a second login, add a T3 provider instance with its own `CODEX_HOME` or `CLAUDE_CONFIG_DIR` folder. All logins of one provider are one candidate, its [account pool](#account-pools).
 
 ### Gemini accounts
 
-Every Antigravity instance that is switched on in T3 is an account of its own ([ADR 0018](docs/adr/0018-gemini-workers-run-on-t3s-stored-logins.md)). Its workers run the official `agy` on the login that T3 stores for it. There is nothing to configure here: add the account in T3 and sign in there.
+Every Antigravity instance that is switched on in T3 is an account of the pool `agy-pool` ([ADR 0018](docs/adr/0018-gemini-workers-run-on-t3s-stored-logins.md)). Its workers run the official `agy` on the login that T3 stores for it. There is nothing to configure here: add the account in T3 and sign in there.
 
 - **Start**: `launch-worker --account <instance>` gives each run a private home folder in `~/.local/state/coding-rules/agy-homes`. It holds links to everything in your home folder except `.gemini`, and a private copy of the stored login. T3's stored logins and the terminal's are only read.
 - **Permissions**: the worker follows your own agy settings (`~/.gemini/antigravity-cli/settings.json`). With `toolPermission: always-proceed` there, agy's plan mode does not keep a reviewer or scout from writing files. Without it, agy denies shell commands and the run fails without a report.
 - **End**: when the worker ends, also after an error, a timeout, Ctrl-C, or SIGTERM, everything it started is stopped, and the login copy is removed with the rest of the folder's `.gemini`, which includes agy's own logs and conversations. The next start removes what a killed run left behind. A file that the worker made directly in its home folder stays there, and `launch-worker` prints where.
 - **Quota**: T3's number for that instance. Only when that is not valid does quota-axi read the account, in a private home folder of the same kind.
 - **Login not found**: when T3's stored login is missing, or T3 uses its "unified" login file, the account is not used. The `Quota unknown:` block says so (`login_not_found`). Sign in to that account again in T3.
-- **agy terminal login**: the login of `agy` in your terminal is a candidate only when T3 has no account with a usable stored login, for example on a machine without T3. An account that is spent, excluded, or of unknown quota does not bring it in.
+- **agy terminal login**: the login of `agy` in your terminal is used only when T3 has no account with a usable stored login, for example on a machine without T3. An account that is spent, excluded, or of unknown quota does not bring it in.
 
 ### Account pools
 
-Claude Code and Codex can run through CLIProxyAPI (CPA), which picks one of its accounts for each request. All accounts of one provider behind one CPA are one candidate, named `claude-pool` or `codex-pool` ([ADR 0017](docs/adr/0017-accounts-behind-a-proxy-are-one-pool.md)). When a provider has two CPAs, the name also has the host, for example `codex-pool-cpa.example.com`.
-
-There is nothing to configure here. A login is behind a CPA when its CLI has another base address than the vendor's own: `ANTHROPIC_BASE_URL` in Claude Code's `settings.json`, else in the shell, or `openai_base_url` in Codex's `config.toml`. The CPA must be a usage source in T3 with the same host and port. Only T3 can read a pool; quota-axi is not asked.
+When a provider has several logins, they are one candidate, the account pool `agy-pool`, `codex-pool`, or `claude-pool` ([ADR 0020](docs/adr/0020-all-logins-of-a-provider-are-one-pool.md)). It holds the main login, every T3 instance with another login, and the accounts behind CLIProxyAPI. You do not have to care which login is which, and there is nothing to configure. A provider with a single direct login has no pool.
 
 - **Spend priority**: the mean of the accounts that are not spent.
 - **Quota left**: the best account's.
 - **Capacity check**: passes when one account passes. The pool is dropped when every account is at 0%.
+- **Start**: a worker starts on the best login for its model that is not spent. Several workers in one plan are spread over the logins that pass the check. The plan names the login as `account`; without one, the worker starts on the main login.
+- **Unknown quota**: an account that cannot be read is left out of the numbers and counted in the `Quota unknown:` block.
+- **Exclude**: `--exclude-account codex_2` skips that T3 instance and `--exclude-account codex-main` the main login; the rest of the pool stays usable. `--exclude-account codex-pool` skips the provider.
 
-An account that T3 cannot read is left out of the numbers and counted in the `Quota unknown:` block. A worker starts on the main login when that one uses the CPA, otherwise on the first T3 instance that does. When a pool is spent, exclude it with `--exclude-account codex-pool`.
+In the JSON, an entry of a pool in `unknownQuota` also has `pool`, `accounts` (how many it shows), and `accountsRead`. When the pool has several logins, each reason also has `login`.
+
+### Logins behind CLIProxyAPI
+
+Claude Code and Codex can run through CLIProxyAPI (CPA), which picks one of its accounts for each request. All its accounts of that provider are in the account pool, and the login is rated on them when it is compared with the pool's other logins ([ADR 0017](docs/adr/0017-accounts-behind-a-proxy-are-one-pool.md)).
+
+There is nothing to configure here. A login is behind a CPA when its CLI has another base address than the vendor's own: `ANTHROPIC_BASE_URL` in Claude Code's `settings.json`, else in the shell, or `openai_base_url` in Codex's `config.toml`. The CPA must be a usage source in T3 with the same host and port. Only T3 can read these accounts; quota-axi is not asked. When several logins use the same CPA, a worker starts on the main login if it is one of them, otherwise on the first T3 instance.
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
@@ -157,8 +164,6 @@ An account that T3 cannot read is left out of the numbers and counted in the `Qu
 | `cpa_not_readable` | T3 shows no account of this provider from the CPA; an HTTP status is quoted | Check the CPA source in T3. After a 404, also check whether CPA was updated to a release without `v0` |
 | `account_not_readable` | Some accounts could not be read | Check their sign-in in CPA, or open T3's Usage page when only a limit has reset |
 | `old_number` | Every number is too old | Open T3's Usage page |
-
-In the JSON, an entry of a pool also has `pool`, `accounts` (how many T3 shows), and `accountsRead`.
 
 **Updating CPA:** update it only to a release that still has the `v0` management API, or after the installed T3 has [PR 55686](https://github.com/pingdotgg/t3code/pull/55686) or an equal fix, because T3 cannot read CPA's `v8` API before that. If an update cannot wait, the quota of Claude and Codex is unknown until then.
 

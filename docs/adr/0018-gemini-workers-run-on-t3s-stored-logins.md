@@ -1,14 +1,14 @@
 # Gemini workers run on T3's stored logins
 
-T3 can hold several Antigravity accounts, but workers used only the login of `agy` in the terminal, because agy keeps one login per home folder and ADR 0009 refused the rest. Workers can run at the same time on different accounts when each has its own `HOME`. So now every Antigravity instance switched on in T3 is an account, told apart by its name, and a worker runs the official `agy` on the login that T3 stores for it.
+T3 can hold several Antigravity accounts, but workers used only the login of `agy` in the terminal, because agy keeps one login per home folder and ADR 0009 refused the rest. Workers can run at the same time on different accounts when each has its own `HOME`. So now every Antigravity instance switched on in T3 is an account, told apart by its name, and a worker runs the official `agy` on the login that T3 stores for it. (Since ADR 0020 these accounts are one candidate, `agy-pool`, not one each.)
 
-- **Stored login**: `providers/antigravity/<SHA-256 of the instance's name>/antigravity-acp/antigravity-oauth-token` beside T3's settings file. When it is missing, a link, or not a regular file, or T3 marks that it uses its "unified" login file, the account is never planned or started, and the plan says why.
+- **Stored login**: `providers/antigravity/<SHA-256 of the instance's name>/antigravity-acp/antigravity-oauth-token` beside T3's settings file. When it is missing, a link, or not a regular file, or T3 marks that it uses its "unified" login file, the account is never planned or started, and the plan says why. (Since ADR 0020 it is counted as an unreadable account of the pool.)
 - **Private home folder**: one per run, in `~/.local/state/coding-rules/agy-homes`, mode 0700. It holds links to every entry of the real home folder except `.gemini`. Its own `.gemini` holds links to `AGENTS.md`, `skills`, and `config`, and a copy of the login with mode 0600.
 - **Cleanup**: when the worker ends, on a timeout, and on SIGINT, SIGTERM, or SIGHUP, everything it started is stopped, and then the links and the whole `.gemini` are removed. Files the worker made directly in the home folder stay, but no login file among them. The cleanup works on open folders, enters only real ones, and unlinks everything else, so it cannot reach through a link.
 - **Permissions**: the worker follows the owner's own agy settings, passed with `--settings`, which agy reads but never saves to. Without them agy 1.6.4 denies a worker's shell commands in plan mode, and can end with exit code 0 and an empty report. The owner chose this.
 - **Killed runs**: a run holds a lock on its folder, and its worker inherits it. The next start cleans every folder without a holder.
 - **Quota**: T3's row for the instance, under the rules of ADR 0016. Otherwise quota-axi reads the account in a private home folder of the same kind.
-- **agy terminal login**: a candidate only when T3 has no account with a usable stored login. Its quota comes from quota-axi.
+- **agy terminal login**: a candidate only when T3 has no account with a usable stored login. Its quota comes from quota-axi. (Since ADR 0020 it is then the login that `agy-pool` starts on, when T3 has accounts without one.)
 
 ## Considered options
 

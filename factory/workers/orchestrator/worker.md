@@ -28,13 +28,13 @@ The stages are at the end of this file. Each names who runs it, its gates, and w
 ## Start a worker
 
 - **Inside T3 Code**: start each worker with T3's delegation tool, on the planned model and effort, and on the plan's `t3Instance` (as `providerInstanceId`) when it has one. T3 cannot start a worker on the `agy terminal login` (the plan's `login`): use `launch-worker` for it.
-- **Elsewhere**: `"$SKILL_DIR/scripts/launch-worker" --route R --model M --effort E --role ROLE --brief FILE --cwd DIR`, adding `--account <account>` when the plan names one. Exit 4 is an infrastructure failure (the account was refused): rerun `plan-workers` with `--exclude-account <name>`. It runs the CLI without an interactive screen and prints the worker's report. Run it in the background when workers can run in parallel.
+- **Elsewhere**: `"$SKILL_DIR/scripts/launch-worker" --route R --model M --effort E --role ROLE --brief FILE --cwd DIR`, adding `--account <account>` when the plan names one. Exit 4 is an infrastructure failure (the login was refused): exclude that login and plan again, as below. It runs the CLI without an interactive screen and prints the worker's report. Run it in the background when workers can run in parallel.
 - Write each brief from [the brief template](../../../skills/multi-llm-default/references/brief.md), with every rule the worker must follow inside it.
 - For a bug, give the test writer and implementer the Spec's reproduction and cause. When the implementer owns the tests, include the bug rule from `write-tests` in its brief.
 - Never answer a trust, permission, or hook prompt for the owner, in any terminal. If a worker stops on one, report it and ask.
 - Wait for completion events; never poll or sleep. Keep a ledger of each worker: role, model, effort, task ID, state. Cancel workers you no longer need.
 - A failed worker may be replaced without asking again: rerun `plan-workers` for its role with `--exclude-model <failed model>` and report the substitution.
-- When a worker fails because its account pool is spent (the plan's `pool`, for example `codex-pool`), exclude the whole pool and plan again: rerun `plan-workers` with `--exclude-account <pool>`. Another model or login of that provider would use the same pool.
+- All logins of one provider are one account pool (the plan's `pool`, for example `codex-pool`), and the plan picks the login a worker starts on. When a login is refused or runs out, exclude only that login and plan again: rerun `plan-workers` with `--exclude-account <account>`, or `--exclude-account <provider>-main` (for example `codex-main`) when the plan names no `account`. Keep earlier exclusions. Exclude the pool, with `--exclude-account <pool>`, only when the login is behind a CPA proxy that serves the whole pool, or when no login is left.
 
 ## Run the review
 
@@ -52,7 +52,7 @@ Run from the repository:
 - It plans that reviewer, writes the brief from the diff, runs the reviewer, and prints its report. A lone reviewer needs no approval.
 - For committed work, add `--base <ref>`, for example the branch point.
 - Exit 3 means the owner must decide (no reviewer left at all, or the reviewer's quota fails the capacity check): show the owner its message and ask. This is the gate `reviewer_choice`.
-- Exit 4 means the reviewer's account was refused: rerun with `--exclude-account <account>`. When the reviewer fails because its account pool is spent, rerun with `--exclude-account <pool>`, for example `codex-pool`.
+- Exit 4 means the reviewer's login was refused. Then, and when the reviewer's login runs out, exclude that login and rerun, by the same rules as in "Start a worker".
 - Exit 2 names what is wrong: an argument, the spec file, the missing skill, or a project or machine file. If it asks for `--author-family`, pass the role table's name it lists.
 - **Inside T3 Code**, add `--plan-only`. It prints JSON with the reviewer's model and effort and a brief file. Start the reviewer with T3's delegation tool on that model and effort (and `t3Instance`, when given), with the brief file's content as the task, so the owner sees it as a child thread.
 - Fix the findings. Run `review-change` again when a fix is substantial.

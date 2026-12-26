@@ -108,7 +108,7 @@ class GeminiPlanTests(GeminiHarness):
     def axi_login(self, name, row):
         (self.qdir / f"login-{digest(content(name))[:12]}.json").write_text(json.dumps({"providers": [row]}))
 
-    def test_each_instance_is_its_own_candidate_with_its_own_number(self):
+    def test_instances_are_one_pool_and_excluding_one_starts_on_the_next(self):
         self.t3(*(t3_row("antigravity", name, window("gemini-weekly", left), email=f"{name}@example.com")
                   for name, left in zip(NAMES, (30, 80, 50))))
         excluded = []
@@ -200,11 +200,12 @@ class GeminiPlanTests(GeminiHarness):
                 worker, plan = self.scout()
                 self.assertEqual((worker["account"], worker["quotaRemaining"]), ("antigravity_2", 40))
                 self.assertEqual(plan["unknownQuota"], [{
-                    "provider": "agy", "account": "antigravity", "candidateFor": ["scout"], "chosenFor": [],
-                    "reasons": [NOT_FOUND], "action": SIGN_IN_AGAIN}])
+                    "provider": "agy", "pool": "agy-pool", "candidateFor": ["scout"], "chosenFor": ["scout"],
+                    "reasons": [{**NOT_FOUND, "login": "antigravity"}], "action": SIGN_IN_AGAIN,
+                    "accounts": 2, "accountsRead": 1}])
         text = self.plan("scout", fmt="text")
-        self.assertIn("    agy, account antigravity (not chosen): T3's stored login for this account was not found. "
-                      f"{SIGN_IN_AGAIN}\n", text)
+        self.assertIn("): 1 of 2 accounts could not be read; antigravity: T3's stored login for this account was not "
+                      f"found. {SIGN_IN_AGAIN}\n", text)
         # A usable account that is excluded or spent keeps the terminal's login out.
         self.assertIsNone(self.scout("--exclude-account", "antigravity_2")[0])
         self.t3(t3_row("antigravity", "antigravity_2", window("gemini-weekly", 0)))
@@ -221,17 +222,19 @@ class GeminiPlanTests(GeminiHarness):
         self.assertEqual((worker["login"], worker["quotaRemaining"]), (TERMINAL, 99))
         self.assertNotIn("account", worker)
         self.assertNotIn("t3Instance", worker)
-        self.assertEqual([(entry["account"], entry["reasons"]) for entry in plan["unknownQuota"]],
-                         [(name, [NOT_FOUND]) for name in NAMES])
+        [entry] = plan["unknownQuota"]
+        self.assertEqual((entry["reasons"], entry["accounts"], entry["accountsRead"]),
+                         ([{**NOT_FOUND, "login": name} for name in NAMES], 4, 1))
         [call] = self.calls()
         self.assertEqual(call["HOME"], str(self.home))
         text = self.plan("--exclude-model", "glm-5.3-flash", "scout", fmt="text")
-        self.assertIn("via agy, agy terminal login  (quota 99%", text)
+        self.assertIn("via agy, agy-pool, agy terminal login  (quota 99%", text)
 
         self.axi(raw_row("agy", status="auth_required"))
         text = self.plan("--exclude-model", "glm-5.3-flash", "scout", fmt="text")
-        self.assertIn("    agy terminal login (chosen: scout): quota-axi: sign-in required. Run `agy login`, then plan "
-                      "again.\n", text)
+        self.assertIn("    agy-pool (chosen: scout): 4 of 4 accounts could not be read; agy terminal login: quota-axi: "
+                      "sign-in required; antigravity: ", text)
+        self.assertIn(f". Run `agy login`, then plan again. {SIGN_IN_AGAIN}\n", text)
 
     def test_terminal_login_without_t3(self):
         self.settings.unlink()
@@ -613,7 +616,7 @@ record["children"] = [subprocess.Popen([sys.executable, "-c", code], start_new_s
         process = review()
         texts = [*process.communicate(timeout=60)]
         self.assertEqual(process.returncode, 0, texts)
-        self.assertIn("via agy, account antigravity_3 (quota 80%)", texts[0])
+        self.assertIn("via agy, agy-pool, account antigravity_3 (quota 80%)", texts[0])
         self.assertIn("REPORT from agy: no findings", texts[0])
         seen = self.started()
         self.assertEqual(seen["cli"][LOGIN][2], digest(content("antigravity_3")))

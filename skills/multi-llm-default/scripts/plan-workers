@@ -9,19 +9,22 @@ is left; it may name any --author-model or a writer (implementer-* or test-write
 run. Without it, the first --author-model counts as that author. Families are looked up from the global role table
 (--roles), so a project override that replaces a role does not make an author unknown, and an author may be of a
 family the machine does not allow; --author-family is only for a single author model the table does not list.
---exclude-model and --exclude-account skip a model or an account (a T3 provider instance, see accounts.py);
---quota live reads the accounts from --settings (T3's settings file). A pick on an extra account carries
-"account" and "t3Instance".
-Every Antigravity instance of T3 is an extra account. One whose stored login is not found is not planned, and the
-unknown-quota block says so. Only when T3 has no account with a usable stored login is the terminal's own agy login a
-candidate; a pick on it carries "login": "agy terminal login" and no "t3Instance".
+--quota live reads the accounts from --settings (T3's settings file, see accounts.py). A provider with several logins
+is one candidate, the account pool <provider>-pool, whether a login is a T3 instance, the main login, or behind
+CLIProxyAPI (CPA, found from the base address in its CLI's settings; its accounts are in the pool, and only T3 can read
+them). The pool's spend priority is the mean of its accounts that are not spent, its quota left is the best account's,
+it passes the capacity check when one account does, and it is left out when every account is spent. Accounts that could
+not be read do not count, and the unknown-quota block says how many and what to do.
+A worker starts on the pool's best login for its model that is not spent, and several workers are spread over the
+logins that pass the capacity check. A login behind a CPA is rated on the accounts there. A pick on a pool carries
+"pool", and one that starts on an extra account, in a pool or not, "account" and "t3Instance"; without them it starts on
+the main login.
+--exclude-model skips a model. --exclude-account skips one login, by the name of its T3 instance or as <provider>-main
+for the main login, and keeps the rest of the pool; with <provider>-pool it skips the provider.
+Every Antigravity instance of T3 is an extra account. No worker starts on one whose stored login is not found. Only when
+T3 has no account with a usable stored login does the terminal's own agy login count; a pick on it carries "login": "agy
+terminal login" and no "t3Instance".
 --quota live asks T3 (`t3 usage limits`) and quota-axi for the raw limits of the providers in use, at the same time.
-A login behind CLIProxyAPI (CPA), found from the base address in its CLI's settings, is not planned on its own: all
-accounts of one provider behind one CPA are one candidate, the account pool <provider>-pool (with the CPA's host added
-when a provider has two). Only T3 can read it. Its spend priority is the mean of its accounts that are not spent, its
-quota left is the best account's, and it passes the capacity check when one account does. A pick on it carries "pool",
-and "account" and "t3Instance" too when the worker starts on an extra account. --exclude-account <provider>-pool
-skips it.
 Per account T3's number counts when it is at most 30 minutes old, none of its limits has reset since and it belongs to
 the worker's login; else quota-axi's does, which reads a Gemini account in a private home folder with a copy of its
 login (see agy_home.py). T3 is never made to refresh, and without T3 quota-axi alone is used.
@@ -66,6 +69,7 @@ import argparse
 import json
 import os
 import sys
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -94,8 +98,8 @@ def family_allowed(table, family):
 
 
 def load_quota(source, settings, table, excluded=()):
-    """Return (quota, notes). quota maps each provider in use to the readings of the accounts and account pools to try,
-    the main login first, without those in `excluded`. ValueError when `source` names a file that is no quota file."""
+    """Return (quota, notes). quota maps each provider in use to the reading of its login or account pool, without the
+    logins and providers in `excluded`. ValueError when `source` names a file that is no quota file."""
     if source == "none":
         return None, []
     in_use = {}
@@ -103,17 +107,12 @@ def load_quota(source, settings, table, excluded=()):
         in_use.setdefault(c.get("quota"), {})[c["model"]] = None
     readable = {p for p in in_use if quotas.has_source(p, table)}
     if source == "live":
-        readings, notes = quotas.read_live(settings, {p: list(models) for p, models in in_use.items() if p}, table,
-                                           excluded)
+        readings, notes = quotas.read_live(settings, {p: list(models) for p, models in in_use.items() if p}, table)
     else:
         readings, notes = quotas.read_file(source, readable)
     readings += [quotas.Reading(p, None, True, reasons=(quotas.NO_SOURCE,)) for p in in_use.keys() - readable
                  if all(r.provider != p for r in readings)]
-    quota = {provider: [] for provider in in_use}
-    for reading in sorted(readings, key=lambda reading: not reading.main):
-        if reading.account not in excluded and reading.pool not in excluded:
-            quota.setdefault(reading.provider, []).append(reading)
-    return quota, notes
+    return quotas.pool_logins(readings, excluded), notes
 
 
 def label(pick):
@@ -123,7 +122,7 @@ def label(pick):
 
 
 def option_key(pick):
-    return pick.get("quota"), pick.get("pool"), pick.get("account"), pick["model"]
+    return pick.get("quota"), pick["model"]
 
 
 def rank(rating):
@@ -134,26 +133,45 @@ def rank(rating):
     return group, priority is None, -(priority or 0), -(rating.left or 0)
 
 
-def choose(candidates, quota, rate, eligible, considered=None):
-    """Return (candidate, rating): the best eligible candidate by rank, then table order, then account order.
+def start_login(reading, rate, started):
+    """The login of `reading` that a worker starts on, or None when it has none that can start and is not spent.
 
-    Every candidate is tried on each account and account pool of its provider; a pick on a pool carries "pool", and one
-    that starts on an extra account "account". One with a limit at 0%, or on which no worker can start, is dropped.
-    `considered` collects the reading and rating of everything tried.
+    `rate` gives a login's rating for the worker's model, and `started` counts the workers already planned on each
+    account, with None for the main login, which a worker's plan does not name. Of the logins that pass the capacity
+    check the least used one comes first, then the best by rank."""
+    usable = [(login, rating) for login in reading.logins if login.startable
+              for rating in [rate(login)] if not rating.spent]
+    passing = [(started[None if login.main else login.account], rank(rating), i)
+               for i, (login, rating) in enumerate(usable) if rating.left is not None and not rating.failed]
+    if passing:
+        return usable[min(passing)[-1]][0]
+    return min(usable, key=lambda option: rank(option[1]))[0] if usable else None
+
+
+def choose(candidates, quota, rate, eligible, workers, considered=None):
+    """Return (candidate, rating): the best eligible candidate by rank, then table order.
+
+    A pick on an account pool carries "pool", and one that starts on an extra account "account". A candidate with a
+    limit at 0%, or on which no worker can start, is dropped. `workers` are the ones planned so far. `considered`
+    collects the reading and rating of everything tried.
     """
     options = []
     for i, c in enumerate(candidates):
-        if not eligible(c):
+        if not eligible(c) or quota is not None and c.get("quota") not in quota:
             continue
-        for j, reading in enumerate((quota or {}).get(c.get("quota"), [None])):
-            rating = rate(c, reading)
-            pick = {**c, **({"pool": reading.pool} if reading and reading.pool else {}),
-                    **({"account": reading.account} if reading and not reading.main else {}),
-                    **({"login": reading.login} if reading and reading.login else {})}
-            if considered is not None:
-                considered[option_key(pick)] = pick, rating, reading
-            if not rating.spent and (reading is None or reading.startable):
-                options.append(((rank(rating), i, j), pick, rating))
+        reading = quota[c.get("quota")] if quota is not None else None
+        rating, pick, login = rate(c, reading), dict(c), None
+        if reading:
+            started = Counter(w.get("account") for w in workers if reading.pool and w.get("pool") == reading.pool)
+            login = start_login(reading, lambda login: rate(c, login), started)
+            named = login or (None if reading.pool else reading)
+            pick.update({key: value for key, value in (
+                ("pool", reading.pool), ("account", named and not named.main and named.account),
+                ("login", named and named.login)) if value})
+        if considered is not None:
+            considered[option_key(pick)] = pick, rating, reading
+        if not rating.spent and (reading is None or login):
+            options.append(((rank(rating), i), pick, rating))
     if not options:
         return None, None
     _, pick, rating = min(options, key=lambda option: option[0])
@@ -186,26 +204,24 @@ def passed_over_notes(role, pick, considered, floor):
 
 
 def unknown_quota(roles, resolutions, providers):
-    """Group unknown options, and pools with an account that could not be read, by provider, account pool and extra
-    account, in plan order."""
+    """One entry for each provider with a login, or an account of its pool, of unknown quota, in plan order."""
     groups = {}
     for role, considered, chosen in sorted(resolutions, key=lambda resolution: roles.index(resolution[0])):
-        for key, (_, rating, reading) in considered.items():
-            if reading is None or rating.left is not None and not (reading.pool and reading.reasons):
+        for key, (_, _, reading) in considered.items():
+            provider, model = key
+            if reading is None:
                 continue
+            logins = quotas.unread(reading, providers.get(provider, {}), [model])
             picked = key == chosen
-            if quotas.NO_SOURCE in reading.reasons and not picked:
+            if not logins or not picked and all(quotas.NO_SOURCE in login.reasons for login in logins):
                 continue
-            provider, pool, account, model = key
-            group = provider, pool, account
-            if group not in groups:
-                counts = {"accounts": len(reading.accounts),
-                          "accountsRead": sum(bool(account.limits) for account in reading.accounts)}
-                entry = {"provider": provider, **({"pool": pool, **counts} if pool else {}),
-                         **({"account": account} if account else {}),
+            if provider not in groups:
+                extra = reading.account if not reading.main else None
+                entry = {"provider": provider, **({"pool": reading.pool} if reading.pool else {}),
+                         **({"account": extra} if extra else {}),
                          **({"login": reading.login} if reading.login else {}), "candidateFor": [], "chosenFor": []}
-                groups[group] = entry, reading, {}
-            entry, _, models = groups[group]
+                groups[provider] = entry, reading, {}
+            entry, _, models = groups[provider]
             models[model] = None
             if role not in entry["candidateFor"]:
                 entry["candidateFor"].append(role)
@@ -213,8 +229,9 @@ def unknown_quota(roles, resolutions, providers):
                 entry["chosenFor"].append(role)
     entries = []
     for entry, reading, models in groups.values():
-        entry["reasons"], entry["action"] = quotas.explain_unknown(reading, providers.get(entry["provider"], {}), models)
-        entries.append(entry)
+        entry["reasons"], entry["action"], counts = quotas.explain_unknown(
+            reading, providers.get(entry["provider"], {}), models)
+        entries.append({**entry, **counts})
     return entries
 
 
@@ -278,7 +295,7 @@ def build_plan(table, roles, quota, authors=(), notes=None, excluded_models=(), 
         author_models = {a["model"] for a in authors}
 
         def best(among, eligible=lambda c: True):
-            return choose(among, quota, rate, eligible, considered)
+            return choose(among, quota, rate, eligible, workers, considered)
 
         pick, rating = best(candidates, lambda c: permitted(c) and c["family"] not in author_families)
         if pick is not None:
@@ -411,12 +428,12 @@ def build_plan(table, roles, quota, authors=(), notes=None, excluded_models=(), 
                     and (role != "test-writer" or may_write_tests(c, author_families))
                     and not (not tests_needed and role.startswith("implementer") and c.get("testsFirst")))
 
-        pick, rating = choose(candidates, quota, rate, eligible, considered)
+        pick, rating = choose(candidates, quota, rate, eligible, workers, considered)
         author_models = {a["model"] for a in authors}
         if role == "test-writer" and pick is not None and pick["model"] in author_models:
             # Only with one family allowed: a model that wrote nothing goes first unless it fails the capacity check.
             other, other_rating = choose(candidates, quota, rate,
-                                         lambda c: eligible(c) and c["model"] not in author_models)
+                                         lambda c: eligible(c) and c["model"] not in author_models, workers)
             if other is not None and not other_rating.failed:
                 pick, rating = other, other_rating
         record(role, considered, pick)
@@ -436,7 +453,7 @@ def build_plan(table, roles, quota, authors=(), notes=None, excluded_models=(), 
         candidate that is not planned (yet)."""
         wrote = {a["family"] for a in authors} | ({extra["family"]} if extra else set())
         pick, _ = choose(table["roles"].get("test-writer", []), quota, rate,
-                         lambda c: permitted(c) and may_write_tests(c, wrote, extra))
+                         lambda c: permitted(c) and may_write_tests(c, wrote, extra), workers)
         return pick is not None
 
     for role in [r for r in roles if r not in ("test-writer", "reviewer")]:
@@ -556,7 +573,8 @@ def main(argv=None):
     ap.add_argument("--minor-author", help="model taken to have written the smaller share: an --author-model or a writer planned this run; default is the first --author-model")
     ap.add_argument("--settings", default=str(accounts.DEFAULT_SETTINGS), help="T3 settings, read with --quota live")
     ap.add_argument("--exclude-account", action="append", default=[],
-                    help="skip this account, e.g. one that refused to start, or this account pool, e.g. codex-pool")
+                    help="skip this login, e.g. codex_2 or codex-main after it refused to start, or a whole provider, "
+                         "e.g. codex-pool")
     ap.add_argument("--format", choices=["text", "json"], default="text")
     args = ap.parse_args(argv)
     if not args.roles and not args.task:

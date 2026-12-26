@@ -509,14 +509,15 @@ class PlanWorkers(unittest.TestCase):
         self.assertEqual(w["capacityCheck"], {"passed": True, "failed": []})
         self.assertEqual(
             set(w.keys()),
-            {"role", "model", "effort", "family", "route", "quotaRemaining", "capacityCheck", "spendPriority", "account", "t3Instance"},
+            {"role", "model", "effort", "family", "route", "quotaRemaining", "capacityCheck", "spendPriority", "pool", "account",
+             "t3Instance"},
         )
 
         text = self.plan("implementer-hard", "--format", "text", roles=self.floored(10), quota_data=fixture)
-        self.assertIn("via codex, account codex_2", text)
+        self.assertIn("via codex, codex-pool, account codex_2", text)
         self.assertIn("(quota 56%)", text)
 
-    def test_main_account_pick_has_no_account_or_t3_instance_keys_and_single_row_matches(self):
+    def test_main_account_pick_has_no_account_or_t3_instance_keys_and_only_the_pool_differs_from_a_single_row(self):
         single = quota(codex=50, claude=30)
         multi_main_wins = self.codex_accounts_fixture(main_pct=50, second_pct=20, claude_pct=30)
         roles_path = self.root / "roles.json"
@@ -538,12 +539,16 @@ class PlanWorkers(unittest.TestCase):
                  "--quota", str(q_multi), "--format", fmt, "implementer-hard", "reviewer"],
                 capture_output=True, text=True, check=True, env=env,
             ).stdout
-            self.assertEqual(out_single, out_multi)
             if fmt == "json":
-                doc = json.loads(out_single)
-                for w in doc["workers"]:
+                single_plan, multi_plan = json.loads(out_single), json.loads(out_multi)
+                self.assertNotIn("codex-pool", out_single)
+                self.assertEqual(multi_plan["workers"][0].pop("pool"), "codex-pool")
+                self.assertEqual(single_plan, multi_plan)
+                for w in multi_plan["workers"]:
                     self.assertNotIn("account", w)
                     self.assertNotIn("t3Instance", w)
+            else:
+                self.assertEqual(out_single.split(), out_multi.replace("codex, codex-pool", "codex").split())
 
     def test_exclude_account_skips_that_account(self):
         fixture = self.codex_accounts_fixture(main_pct=20, second_pct=56, claude_pct=30)
@@ -572,15 +577,15 @@ class PlanWorkers(unittest.TestCase):
         self.assertEqual(by_role["implementer-hard"]["account"], "codex_2")
         self.assertEqual(by_role["test-writer"]["family"], "claude")
 
-    def test_notes_name_non_main_account_for_effort_cap_and_below_floor(self):
+    def test_notes_name_the_pool_for_effort_cap_and_below_floor(self):
         fixture = self.codex_accounts_fixture(main_pct=3, second_pct=8, claude_pct=2)
         override = {"limits": {"effortCaps": {"gpt-6.2-sol": "low"}}}
         plan = self.plan("implementer-hard", roles=self.floored(10), override=override, quota_data=fixture)
         [w] = plan["workers"]
         self.assertEqual(w["account"], "codex_2")
         self.assertFalse(w["capacityCheck"]["passed"])
-        self.assertTrue(any("gpt-6.2-sol on codex_2 effort lowered" in n for n in plan["notes"]), plan["notes"])
-        self.assertTrue(any("gpt-6.2-sol on codex_2" in n and "weekly" in n and "quota floor" in n
+        self.assertTrue(any("gpt-6.2-sol on codex-pool effort lowered" in n for n in plan["notes"]), plan["notes"])
+        self.assertTrue(any("gpt-6.2-sol on codex-pool" in n and "weekly" in n and "quota floor" in n
                             and "ask the owner before using it" in n for n in plan["notes"]), plan["notes"])
 
     def two_codex_accounts(self, main_limits, second_limits, read_at="2026-12-24T12:00:00Z"):
@@ -603,7 +608,7 @@ class PlanWorkers(unittest.TestCase):
         plan = self.plan("--exclude-model", "claude-sonnet-5-6", "implementer-hard", roles=self.floored(10),
                          quota_data=fixture)
         [w] = plan["workers"]
-        self.assertEqual((w.get("account"), w["spendPriority"]), ("codex_2", 0.4))
+        self.assertEqual((w.get("account"), w["spendPriority"]), ("codex_2", 0))  # the mean of -0.4 and 0.4
 
     def test_an_account_at_zero_on_any_applying_limit_is_never_chosen(self):
         fixture = self.two_codex_accounts(
@@ -706,10 +711,10 @@ class PlanWorkers(unittest.TestCase):
         [w] = plan["workers"]
         self.assertEqual(w["model"], "gpt-6.2-sol")
         self.assertEqual(w["account"], "codex_2")
-        self.assertEqual(w["spendPriority"], 1.6533)
+        self.assertEqual(w["spendPriority"], 0.9466)  # the mean of both
 
         text = self.plan("implementer-hard", "--format", "text", roles=self.floored(10), quota_data=fixture)
-        self.assertIn("(quota 56%, spend priority 1.6533)", text)
+        self.assertIn("(quota 56%, spend priority 0.9466)", text)
 
     def test_account_below_quota_floor_loses_to_one_above_it_even_with_higher_spend_priority(self):
         # main: 8% left (< floor 10), 5% timeLeft -> gap 0.6316; second: 30% left, 50% timeLeft -> gap -0.8.
@@ -724,7 +729,7 @@ class PlanWorkers(unittest.TestCase):
         self.assertEqual(w["model"], "gpt-6.2-sol")
         self.assertEqual(w["account"], "codex_2")
         self.assertEqual(w["capacityCheck"], {"passed": True, "failed": []})
-        self.assertEqual(w["spendPriority"], -0.8)
+        self.assertEqual(w["spendPriority"], -0.0842)  # the mean of both
 
     def test_known_spend_priority_beats_unknown_and_equal_spend_priority_falls_back_to_headroom(self):
         fixture_known = self.codex_accounts_fixture(

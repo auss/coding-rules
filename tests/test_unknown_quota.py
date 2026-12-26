@@ -155,8 +155,8 @@ class UnknownQuotaTests(QuotaHarness):
         for name in ("main", "profile-.codex-2"):
             (self.qdir / f"{name}.exit").write_text("1")
         entries = {(e["provider"], e.get("account")): e for e in self.unknown_quota(self.plan("implementer-hard"))}
-        self.assertEqual(entries["codex", None]["action"], "Run `codex login`, then plan again.")
-        self.assertEqual(entries["codex", "codex_2"]["action"],
+        self.assertEqual(entries["codex", None]["action"],
+                         "Run `codex login`, then plan again. "
                          f"Run `CODEX_HOME={shlex.quote(str(self.home / '.codex-2'))} codex login`, then plan again.")
         self.assertEqual(entries["claude", None]["reasons"][0]["detail"], "rate limited")
 
@@ -251,7 +251,8 @@ class UnknownQuotaTests(QuotaHarness):
                          "--minor-author", "gpt-6.2-sol", "reviewer")
         self.assertEqual([w["model"] for w in plan["workers"]], ["gpt-6.2-sol"])
         [entry] = self.unknown_quota(plan)
-        self.assertEqual((entry["account"], entry["candidateFor"], entry["chosenFor"]), ("codex_2", ["reviewer"], []))
+        self.assertEqual((entry["reasons"][0]["login"], entry["candidateFor"], entry["chosenFor"]),
+                         ("codex_2", ["reviewer"], ["reviewer"]))
 
     # --- Sign-in commands ---
 
@@ -298,17 +299,13 @@ class UnknownQuotaTests(QuotaHarness):
         self.assertNotIn("alice@example.com", out.stdout + out.stderr)
         self.assertNotIn("bob@example.com", out.stdout + out.stderr)
         plan = json.loads(out.stdout)
-        by_acct = {e.get("account"): e for e in self.unknown_quota(plan)}
-        self.assertEqual(by_acct["codex_2"]["action"],
-                         f"Run `CODEX_HOME={shlex.quote(str(normal_codex_dir))} codex login`, then plan again.")
-        self.assertEqual(by_acct["codex_quoted"]["action"],
-                         f"Run `CODEX_HOME={shlex.quote(str(quoted_dir))} codex login`, then plan again.")
-        self.assertEqual(by_acct["codex_at"]["action"],
-                         "Run `CODEX_HOME=<folder of codex_at> codex login`, then plan again.")
-        self.assertEqual(by_acct["claude_work"]["action"],
-                         f"Run `CLAUDE_CONFIG_DIR={shlex.quote(str(normal_claude_dir))} claude auth login`, then plan again.")
-        self.assertEqual(by_acct["claude_at"]["action"],
-                         "Run `CLAUDE_CONFIG_DIR=<folder of claude_at> claude auth login`, then plan again.")
+        actions = {e["pool"]: e["action"] for e in self.unknown_quota(plan)}
+        self.assertEqual(actions, {
+            "codex-pool": f"Run `CODEX_HOME={shlex.quote(str(normal_codex_dir))} codex login`, then plan again. "
+                          f"Run `CODEX_HOME={shlex.quote(str(quoted_dir))} codex login`, then plan again. "
+                          "Run `CODEX_HOME=<folder of codex_at> codex login`, then plan again.",
+            "claude-pool": f"Run `CLAUDE_CONFIG_DIR={shlex.quote(str(normal_claude_dir))} claude auth login`, then plan "
+                           "again. Run `CLAUDE_CONFIG_DIR=<folder of claude_at> claude auth login`, then plan again."})
 
         # Without signIn in role table (both main and extra)
         table_no_signin = self.base_table()
@@ -318,9 +315,10 @@ class UnknownQuotaTests(QuotaHarness):
             raw_row("claude", windows=[{"id": "weekly", "percentRemaining": 60}]),
         )
         plan_no_signin = self.plan("implementer-hard", roles=table_no_signin)
-        by_key = {(e["provider"], e.get("account")): e for e in self.unknown_quota(plan_no_signin)}
-        self.assertEqual(by_key[("codex", None)]["action"], "Sign in to codex again, then plan again.")
-        self.assertEqual(by_key[("codex", "codex_2")]["action"], "Sign in to codex again, then plan again.")
+        by_provider = {e["provider"]: e for e in self.unknown_quota(plan_no_signin)}
+        self.assertEqual(by_provider["codex"]["action"], "Sign in to codex again, then plan again.")
+        self.assertEqual([r["login"] for r in by_provider["codex"]["reasons"]],
+                         ["codex", "codex_2", "codex_quoted", "codex_at"])
 
     # --- Chosen, not chosen, one entry for several roles ---
 
@@ -342,17 +340,11 @@ class UnknownQuotaTests(QuotaHarness):
             "providers": [raw_row("codex", account_id="second", status="rate_limited")],
         }))
         plan = self.plan("implementer-hard", "scout", roles=table)
-        unknown = self.unknown_quota(plan)
-        self.assertEqual(len(unknown), 2)
-        by_acct = {e.get("account"): e for e in unknown}
-        main_entry = by_acct[None]
-        self.assertEqual(main_entry["provider"], "codex")
-        self.assertNotIn("account", main_entry)
-        self.assertEqual(main_entry["candidateFor"], ["implementer-hard", "scout"])
-        self.assertEqual(main_entry["chosenFor"], ["implementer-hard", "scout"])
-        extra_entry = by_acct["codex_2"]
-        self.assertEqual(extra_entry["candidateFor"], ["implementer-hard", "scout"])
-        self.assertEqual(extra_entry["chosenFor"], [])
+        [entry] = self.unknown_quota(plan)
+        self.assertEqual((entry["provider"], entry["pool"], "account" in entry), ("codex", "codex-pool", False))
+        self.assertEqual(entry["candidateFor"], ["implementer-hard", "scout"])
+        self.assertEqual(entry["chosenFor"], ["implementer-hard", "scout"])
+        self.assertEqual([r["login"] for r in entry["reasons"]], ["codex", "codex_2"])
         self.assert_invariant(plan)
 
     def test_when_all_known_unknown_quota_is_empty_and_no_text_block(self):
@@ -567,8 +559,8 @@ class UnknownQuotaTests(QuotaHarness):
         text = self.plan("--author-model", "claude-opus-5-6", "reviewer", "scout", roles=table, fmt="text")
         expected_lines = [
             "  Quota unknown:",
-            "    codex (chosen: reviewer): quota-axi: sign-in required. Run `codex login`, then plan again.",
-            "    codex, account codex_2 (not chosen): quota-axi: failed (rate limited). Plan again later.",
+            "    codex-pool (chosen: reviewer): 2 of 2 accounts could not be read; codex: quota-axi: sign-in required; "
+            "codex_2: quota-axi: failed (rate limited). Run `codex login`, then plan again. Plan again later.",
             "    local (chosen: scout): neither T3 nor quota-axi can read this provider.",
         ]
         block = "\n".join(expected_lines)
@@ -594,8 +586,8 @@ class UnknownQuotaTests(QuotaHarness):
             {"model": "gpt-6-luna", "effort": "low", "family": "gpt", "quota": "codex"},
         ]
         text_multi = self.plan("implementer-hard", "scout", roles=table_multi, fmt="text")
-        self.assertIn("    codex (chosen: implementer-hard, scout): quota-axi: sign-in required. "
-                      "Run `codex login`, then plan again.", text_multi)
+        self.assertIn("    codex-pool (chosen: implementer-hard, scout): 2 of 2 accounts could not be read; codex: "
+                      "quota-axi: sign-in required; ", text_multi)
 
     # --- --quota FILE and --quota none ---
 
