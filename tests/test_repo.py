@@ -97,7 +97,7 @@ class Repo(unittest.TestCase):
 
     def test_the_worker_brief_scopes_the_em_dash_rule_to_added_lines(self):
         template = BRIEF.read_text().split("```text\n", 1)[1].split("```", 1)[0]
-        self.assertEqual(template.splitlines()[0], "Brief template: v2")
+        self.assertEqual(template.splitlines()[0], "Brief template: v3")
         must = template.split("Must:\n", 1)[1].split("\n\n", 1)[0]
         never = template.split("Never:\n", 1)[1].split("\n\n", 1)[0]
         self.assertIn("em dash", must)
