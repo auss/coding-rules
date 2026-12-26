@@ -1,3 +1,7 @@
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
 import json
 from pathlib import Path
 import shutil
@@ -5,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -49,6 +54,16 @@ PROVIDERS = {
         ],
     },
 }
+
+
+def load_build_factory():
+    loader = importlib.machinery.SourceFileLoader("build_factory", str(SCRIPT))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+BUILD_FACTORY = load_build_factory()
 
 
 def write_yaml(path, data):
@@ -161,13 +176,23 @@ class FactoryTests(unittest.TestCase):
     maxDiff = None
 
     def run_factory(self, *args):
+        """build-factory's main() in this process: starting Python for each case took most of this file's CPU time."""
+        argv = [str(SCRIPT), *map(str, args)]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            code = BUILD_FACTORY.main()
+        return subprocess.CompletedProcess(argv, code, stdout.getvalue(), stderr.getvalue())
+
+    def run_command(self, *args):
+        """The same as a real command."""
         return subprocess.run(
             [sys.executable, str(SCRIPT), *map(str, args)], capture_output=True, text=True,
             cwd=ROOT,
         )
 
     def test_real_factory(self):
-        result = self.run_factory("--check")
+        result = self.run_command("--check")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), [
             "roles.json: ok", "skills/multi-llm-default/SKILL.md: ok",
@@ -517,7 +542,9 @@ Next: `end` (finished)
             root = Path(temp) / "factory"
             make_factory(root)
             change(root, FOREMAN, ("workerRole",), "custom")
-            self.assert_invalid(root, "workers", "exactly one workerRole: foreman")
+            stderr = self.assert_invalid(root, "workers", "exactly one workerRole: foreman")
+            command = self.run_command("--factory", root)
+            self.assertEqual((command.returncode, command.stdout, command.stderr), (1, "", stderr))
 
     def assert_invalid(self, root, file, word):
         result = self.run_factory("--factory", root)
