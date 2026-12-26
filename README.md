@@ -84,7 +84,7 @@ Steps for the agent:
 
 ## Live quota
 
-`plan-workers` reads the raw limits of every provider in the role table (percentage left, reset time, length) and calculates its own spend priority and capacity check from them. It asks T3 (`t3 usage limits`, at most 10 seconds) and `quota-axi` at the same time and takes the first valid number for each account: T3's, then quota-axi's. T3's number is valid when:
+`plan-workers` reads the raw limits of every provider in the role table (percentage left, reset time, length) and calculates its own spend priority and capacity check from them. It asks T3 (`t3 usage limits`, at most 30 seconds) and `quota-axi` at the same time and takes the first valid number for each account: T3's, then quota-axi's. T3's number is valid when:
 
 - it is at most 30 minutes old, and no limit that counts has reset since;
 - it belongs to the login the worker will use: a T3 instance of its own or, for a login behind CLIProxyAPI, an account of its [account pool](#account-pools);

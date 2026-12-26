@@ -204,13 +204,13 @@ class T3QuotaTests(T3Harness):
                 self.axi(raw_row("codex", status="auth_required"))
                 self.assert_codex_unknown([failed("T3", detail), SIGN_IN], "Run `codex login`, then plan again.")
 
-    def test_hanging_t3_is_stopped_after_10_seconds_with_its_children(self):
+    def test_hanging_t3_is_stopped_after_30_seconds_with_its_children(self):
         (self.qdir / "t3.hang").touch()
         self.extra_env["FAKE_T3_WAIT"] = "3"  # long enough for the fake to start its child
         started = time.monotonic()
         self.assertEqual(self.codex()[0]["quotaRemaining"], 40)
         self.assertLess(time.monotonic() - started, 20)
-        self.assertEqual((self.qdir / "t3.timeout").read_text(), "10")
+        self.assertEqual((self.qdir / "t3.timeout").read_text(), "30")
         child = int((self.qdir / "t3.hang").read_text())
         for _ in range(100):  # a killed child stays visible until init has collected it
             if not running(child):
