@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-GATE = "uv run --no-project --python 3.9 --with-requirements requirements-dev.txt python -m unittest discover -s tests"
+GATE = "uv run --no-project --python 3.9 --with-requirements requirements-dev.txt python bin/gate"
 BUILD = "uv run --no-project --python 3.9 --with-requirements requirements-dev.txt python bin/build-factory"
 # The sentence that marks a generated file; {} is its source inside factory/.
 MARKER = "By bin/build-factory from {}. Never edit this file by hand: edit factory/ and run bin/build-factory."
