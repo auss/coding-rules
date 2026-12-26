@@ -1,5 +1,5 @@
 <!-- By bin/build-factory from factory/stages/review.md. Never edit this file by hand: edit factory/ and run bin/build-factory. -->
-Brief template: v2
+Brief template: v3
 
 Goal: Review the change in this repository against its spec and for bugs, and report findings.
 Role: reviewer. Read only: never edit, create, or delete files.
@@ -15,7 +15,7 @@ Must:
 - Where this brief and the skill differ, follow this brief: untracked files are part of the change even when the diff is empty, and the report is one list, not one per part.
 - Give every sub-agent the rules under Never.
 - Look for bugs yourself as well: read the whole change and the code it touches, not only the diff.
-- Run the repository's own tests or checks if it has them; report each command with its exit code. A check that your sandbox blocks is "not run", not a finding.
+- Run the repository's own tests or checks yourself, once, if it has them, with the exact command the repository names; report each command with its exit code. Tell every sub-agent not to run them. Never run two test suites at the same time. A check that your sandbox blocks is "not run", not a finding.
 - Give each finding once, even when several parts of the review found it, as file:line, severity (blocker, should-fix, or nit), and a concrete failure scenario or the spec line it breaks.
 - List every requirement of the spec that you could not verify, and what would prove it.
 

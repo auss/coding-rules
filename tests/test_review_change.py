@@ -94,7 +94,7 @@ class ReviewChange(unittest.TestCase):
         plan = json.loads(out.stdout)
         self.assertEqual((plan["reviewer"]["model"], plan["reviewer"]["effort"]), ("gpt-6.2-sol", "low"))
         brief = Path(plan["brief"]).read_text()
-        self.assertEqual(brief.splitlines()[0], "Brief template: v2")
+        self.assertEqual(brief.splitlines()[0], "Brief template: v3")
         self.assertNotIn("em dash", brief)
         self.assertIn("git diff --merge-base HEAD`", brief)
         self.assertIn("new_module.py", brief)
@@ -275,7 +275,7 @@ class ReviewChange(unittest.TestCase):
 
     def expected_brief(self, base, untracked, files, spec, skill):
         return (
-            "Brief template: v2\n"
+            "Brief template: v3\n"
             "\n"
             "Goal: Review the change in this repository against its spec and for bugs, and report findings.\n"
             "Role: reviewer. Read only: never edit, create, or delete files.\n"
@@ -295,7 +295,9 @@ class ReviewChange(unittest.TestCase):
             "even when the diff is empty, and the report is one list, not one per part.\n"
             "- Give every sub-agent the rules under Never.\n"
             "- Look for bugs yourself as well: read the whole change and the code it touches, not only the diff.\n"
-            "- Run the repository's own tests or checks if it has them; report each command with its exit code. "
+            "- Run the repository's own tests or checks yourself, once, if it has them, with the exact command the "
+            "repository names; report each command with its exit code. Tell every sub-agent not to run them. "
+            "Never run two test suites at the same time. "
             'A check that your sandbox blocks is "not run", not a finding.\n'
             "- Give each finding once, even when several parts of the review found it, as file:line, "
             "severity (blocker, should-fix, or nit), and a concrete failure scenario or the spec line it breaks.\n"
