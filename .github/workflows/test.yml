@@ -3,6 +3,9 @@ on:
   push:
     branches: [main]
   pull_request:
+permissions:
+  actions: read
+  contents: read
 concurrency:
   group: test-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
@@ -11,5 +14,38 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # A pull request's run records the tree it tested, which is the merge's and not the head commit's. A push to main
+      # with that tree skips the tests. A run from a fork does not count: it can change this file. On any
+      # error, and when somebody re-runs the job, they run.
+      - id: tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REPO_ID: ${{ github.repository_id }}
+          EVENT: ${{ github.event_name }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "tree=$tree" | tee "$RUNNER_TEMP/tree" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = push ] && [ "$ATTEMPT" = 1 ]; then
+            run=$(gh api "repos/$REPO/actions/artifacts?name=tested-$tree&per_page=100" --jq \
+              "[.artifacts[].workflow_run | select(.head_repository_id == $REPO_ID) | .id][0] // empty") || run=
+            if [ -n "$run" ]; then
+              echo "Run $run already passed on tree $tree: the tests are skipped."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "No run is known to have passed on tree $tree: the tests run."
+            fi
+          fi
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: steps.tree.outputs.skip != 'true'
       - run: uv run --no-project --python 3.9 --with-requirements requirements-dev.txt python bin/gate
+        if: steps.tree.outputs.skip != 'true'
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        with:
+          name: tested-${{ steps.tree.outputs.tree }}
+          path: ${{ runner.temp }}/tree
+          retention-days: 30
+          overwrite: true
