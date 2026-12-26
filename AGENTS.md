@@ -4,6 +4,8 @@
 
 `uv run --no-project --python 3.9 --with-requirements requirements-dev.txt python bin/gate` is the whole gate (134 seconds with 4 jobs on a loaded 8-core machine; no fast part). It runs the test files in parallel; `--jobs N` sets how many at a time (default: half of the CPUs, 4 at most). CI runs it on every PR and on pushes to `main`.
 
+On a push to `main`, CI skips the tests when a PR's run already passed on exactly the same files.
+
 ## Generated files
 
 Edit `factory/` and run `uv run --no-project --python 3.9 --with-requirements requirements-dev.txt python bin/build-factory` to update `roles.json` or any file marked as generated. Never edit generated files by hand. The gate fails when they are out of date.
