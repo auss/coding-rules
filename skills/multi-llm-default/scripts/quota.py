@@ -47,7 +47,7 @@ import agy_home
 DAY = 24 * 3600
 # A limit passes the capacity check when what is left lasts this long, or until its reset.
 LASTS = 30 * 60
-T3_TIMEOUT = 10
+T3_TIMEOUT = 30  # it takes 1.4 seconds on an idle machine, and took 17 on a CPU shared with 8 busy processes
 T3_MAX_AGE = timedelta(minutes=30)
 USAGE_PAGE = "Open T3's Usage page, then plan again."
 SIGN_IN_T3 = "Sign in to that account again in T3, then plan again."

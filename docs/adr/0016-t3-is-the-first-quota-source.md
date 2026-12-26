@@ -19,7 +19,7 @@ T3's number is valid when all of this holds:
 
 - T3 refreshes only while someone uses it, and we never force it. After a long break its numbers are too old, and the plan says "Open T3's Usage page, then plan again."
 - T3's JSON has no version. An output we do not recognise counts as a failed source, a malformed row only for its own account, and quota-axi's numbers still count.
-- T3 has 10 seconds. Without `t3` on the PATH, quota-axi alone is used and the plan does not mention T3.
+- T3 has 30 seconds. It had 10 until 2026-12-26, which was too short on a loaded machine: a plan then rested on unknown quota, and its worker started on a spent account. Without `t3` on the PATH, quota-axi alone is used and the plan does not mention T3.
 - When T3 answers but has no valid number, the plan names T3's action, not quota-axi's, so it no longer asks for `codex login` where Codex runs through a proxy. The exception is a Cursor row without Cursor's own limits: nothing in T3 brings them back, so quota-axi's action counts.
 - A login matches by instance name only. The same login in two folders is merged when T3 gives both rows the same email and plan, or quota-axi the same account id.
 - `agy` is still read from quota-axi: T3 keeps its own Gemini login, which cannot be matched to the terminal's yet. (Replaced by ADR 0018: T3's Gemini accounts are candidates, and only the terminal's login is read from quota-axi alone.)
