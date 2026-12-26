@@ -16,7 +16,7 @@ EM_DASH_RULE = (f'- In text you write, use a plain dash "-" instead of the em da
 EM_DASH_SUFFIXES = (".md", ".json", ".py", ".yaml", ".yml", "")
 RULE_FILE = "instructions/AGENTS.md"
 BRIEF = REPO / "skills/multi-llm-default/references/brief.md"
-GATE_COMMAND = "uv run --no-project --python 3.9 --with-requirements requirements-dev.txt python -m unittest discover -s tests"
+GATE_COMMAND = "uv run --no-project --python 3.9 --with-requirements requirements-dev.txt python bin/gate"
 
 
 def tracked_and_new_files():
@@ -241,10 +241,13 @@ class Repo(unittest.TestCase):
             text = (REPO / relpath).read_text()
             self.assertIn(GATE_COMMAND, text, relpath)
             for n, line in enumerate(text.splitlines(), 1):
-                if "unittest discover" in line:
-                    self.assertIn(GATE_COMMAND, line, f"{relpath}:{n} has a non-gate unittest discover command")
-                    self.assertEqual(line.count("unittest discover"), line.count(GATE_COMMAND),
-                                     f"{relpath}:{n} has an extra unittest discover command")
+                self.assertNotIn("unittest discover", line, f"{relpath}:{n} has a non-gate unittest discover command")
+                if "bin/gate" in line:
+                    self.assertIn(GATE_COMMAND, line, f"{relpath}:{n} has a non-gate bin/gate command")
+                    self.assertEqual(line.count("bin/gate"), line.count(GATE_COMMAND),
+                                     f"{relpath}:{n} has an extra bin/gate command")
+        for relpath in ("bin/gate", "bin/build-factory"):
+            self.assertIn(f'GATE = "{GATE_COMMAND}"\n', (REPO / relpath).read_text(), relpath)
 
     def test_ci_workflow_pins_setup_uv_by_commit_sha(self):
         text = (REPO / ".github/workflows/test.yml").read_text()

@@ -198,7 +198,7 @@ To change a role, a limit, the workflow, or the reviewer's text, edit `factory/`
 The gate needs [uv](https://docs.astral.sh/uv/), which installs Python 3.9 and the packages pinned in `requirements-dev.txt` on its first run.
 
 ```sh
-uv run --no-project --python 3.9 --with-requirements requirements-dev.txt python -m unittest discover -s tests
+uv run --no-project --python 3.9 --with-requirements requirements-dev.txt python bin/gate
 ```
 
 ## License
