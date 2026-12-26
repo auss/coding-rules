@@ -268,7 +268,7 @@ class ReviewChange(unittest.TestCase):
             cwd=self.repo, capture_output=True, text=True, env=env,
         )
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("Review by gpt-6.2-sol / low via codex, account codex_2 (quota 56%)", out.stdout)
+        self.assertIn("Review by gpt-6.2-sol / low via codex, codex-pool, account codex_2 (quota 56%)", out.stdout)
         self.assertIn("REPORT from codex: no findings", out.stdout)
         rec = json.loads((self.record / "codex.json").read_text())
         self.assertEqual(rec["CODEX_HOME"], str(second_dir))
@@ -766,11 +766,13 @@ class ReviewChange(unittest.TestCase):
         self.assertIn("unknownQuota", plan)
         self.assertEqual(plan["unknownQuota"], [{
             "provider": "codex",
-            "account": "codex_2",
+            "pool": "codex-pool",
             "candidateFor": ["reviewer"],
-            "chosenFor": [],
-            "reasons": [{"source": "quota-axi", "code": "source_failed", "detail": "rate limited"}],
+            "chosenFor": ["reviewer"],
+            "reasons": [{"source": "quota-axi", "code": "source_failed", "detail": "rate limited", "login": "codex_2"}],
             "action": "Plan again later.",
+            "accounts": 2,
+            "accountsRead": 1,
         }])
         self.assertEqual(list(self.record.iterdir()), [])
 

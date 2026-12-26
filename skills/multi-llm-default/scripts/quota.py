@@ -6,9 +6,10 @@ A live reading (read_live) is T3's (`t3 usage limits`) when that is valid, else 
 within one account. T3's counts only when it is at most 30 minutes old, no limit that counts for a candidate has reset
 since, and it belongs to the login the worker will use.
 
-A login behind CLIProxyAPI (CPA), which accounts.cpa_endpoint finds, is never read on its own: CPA picks the account for
-each request. All accounts of one provider behind one CPA are one account pool, with one reading that holds a reading of
-each account. Only T3 can read them, from the usage source with the CPA's address. rate() combines their ratings.
+All logins of one provider are one account pool (pool_logins), with one reading that holds a reading of each login. A
+login behind CLIProxyAPI (CPA), which accounts.cpa_endpoint finds, holds a reading of each account behind that CPA in
+turn, as CPA picks the account for each request. Only T3 can read those, from the usage source with the CPA's address.
+rate() combines the ratings of all accounts.
 
 A Gemini account of T3 is read by quota-axi in a private home folder with a copy of its stored login (agy_home.py). The
 terminal's agy login is read only when T3 has no account with a usable stored login, and never from T3.
@@ -19,7 +20,8 @@ A reading can also come from a file in this format (read_file):
                               "seconds": 604800}]}],
    "notes": []}
 account, main, readAt, resetsAt, seconds and notes are optional, except that a row that is not its provider's main
-login (by default the first row is) needs an account; empty limits means unknown quota.
+login (by default the first row is) needs an account; empty limits means unknown quota. Rows of one provider are its
+logins, so several of them are an account pool too.
 
 Only raw values are taken from quota-axi: never its pace, scopes, selection or runway. No email, account id,
 locator, attempt or key of a T3 usage source leaves this module, and nothing from T3's id, displayName or notices,
@@ -36,7 +38,7 @@ import signal
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Tuple
@@ -100,12 +102,17 @@ EMPTY_FILE = Reason("quota file", "source_failed", "no limits in the file")
 
 @dataclass(frozen=True)
 class Reading:
-    """One account's limits at read_at; no limits means its quota is unknown.
+    """One login's limits at read_at; no limits means its quota is unknown.
 
-    reasons has one entry per source that was tried and gave no valid number. For an account pool, `pool` is its name,
-    `accounts` holds a reading of each account, `limits` stays empty, and `account` and `main` are the login a worker
-    starts on. A pool with a number has a reason too when one of its accounts could not be read. `login` names a login
-    that is no T3 account. No worker can start on a reading that is not `startable`.
+    reasons has one entry per source that was tried and gave no valid number. `login` names a login that is no T3
+    account. No worker can start on a login that is not `startable`.
+
+    A login behind a CPA has the CPA's address in `cpa` and a reading of each account there in `accounts`; its own
+    `limits` stay empty, and it has a reason when an account could not be read. A `shared` account is also another login
+    of the provider, which counts instead of it in the pool.
+    An account pool has its name in `pool` and its logins in `accounts`; only its provider is set besides.
+
+    `identities` tell whether two readings are of the same login. They hold emails, so they stay in this module.
     """
     provider: Optional[str]
     account: Optional[str]
@@ -119,6 +126,21 @@ class Reading:
     accounts: Tuple["Reading", ...] = ()
     login: Optional[str] = None
     startable: bool = True
+    cpa: Optional[Tuple[str, int]] = None
+    shared: bool = False
+    identities: Tuple[tuple, ...] = field(default=(), repr=False)
+
+    @property
+    def logins(self):
+        """The logins a worker can be planned on: those of the pool, or this one."""
+        return self.accounts if self.pool else (self,)
+
+    @property
+    def counted(self):
+        """The accounts that the rating rests on, each one once. A CPA that shows none stands for itself."""
+        if not self.pool:
+            return self.accounts or (self,)
+        return tuple(account for login in self.accounts for account in login.counted if not account.shared)
 
 
 @dataclass(frozen=True)
@@ -234,7 +256,8 @@ def live_reading(provider, row, generated_at, account, main, problem=None, home=
     windows = row.get("windows") if row else None
     limits = tuple(filter(None, map(window_limit, windows))) if reason is None and isinstance(windows, list) else ()
     read_at = parse_time(state.get("refreshedAt")) or parse_time(generated_at)
-    return Reading(provider, account, main, read_at, limits, "quota-axi", (reason,) if reason else (), home)
+    return Reading(provider, account, main, read_at, limits, "quota-axi", (reason,) if reason else (), home,
+                   identities=identities(row) if reason is None else ())
 
 
 def run(argv, timeout, env=None):
@@ -291,15 +314,15 @@ def rows_of(doc, providers):
             and isinstance(row.get("provider"), str) and row["provider"] in providers)
 
 
-def identity(row):
-    """(provider, accountId or email) from a --full row, or None."""
+def identities(row):
+    """((provider, accountId or email),) from a --full row, or () when it has neither."""
     who = row.get("account")
     if isinstance(who, dict):
         for key in ("accountId", "email"):
             ident = who.get(key)
             if isinstance(ident, str) and ident:
-                return row["provider"], ident
-    return None
+                return ((row["provider"], ident),)
+    return ()
 
 
 def has_source(provider, table):
@@ -370,16 +393,18 @@ def row_reading(row, empty, entry, models, now):
         return replace(empty, read_at=read_at, reasons=(Reason("T3", "old_number", detail, USAGE_PAGE),))
     if not counting:
         return replace(empty, reasons=(Reason("T3", "source_failed"),))
-    return replace(empty, read_at=read_at, limits=limits)
+    # One email can have several workspaces, so the plan has to be the same too.
+    who = (empty.provider, row.get("email"), row.get("plan"))
+    return replace(empty, read_at=read_at, limits=limits,
+                   identities=(who,) if all(isinstance(part, str) and part for part in who) else ())
 
 
 def t3_reading(usage, provider, name, main, table, models, now):
-    """(the account's reading, its identity or None) from T3's usage. The reading has limits only when it is valid for
-    these candidate models."""
+    """The login's reading from T3's usage, with limits only when it is valid for these candidate models."""
     empty = Reading(provider, name, main, source="T3")
     if usage.failed:
         hint = ", is T3 running?" if usage.exited else ""
-        return replace(empty, reasons=(replace(usage.failed, detail=usage.failed.detail + hint),)), None
+        return replace(empty, reasons=(replace(usage.failed, detail=usage.failed.detail + hint),))
     login = name or provider
     check = f"Check the account {login} in T3, then plan again."
     driver, entry = t3_driver(provider, table), table.get("providers", {}).get(provider, {})
@@ -389,15 +414,13 @@ def t3_reading(usage, provider, name, main, table, models, now):
             continue
         reading = row_reading(row, empty, entry, models, now)
         if reading.limits:
-            # One email can have several workspaces, so the plan has to be the same too.
-            who = (provider, row.get("email"), row.get("plan"))
-            return reading, who if all(isinstance(part, str) and part for part in who) else None
+            return reading
         reasons += [replace(reason, action=reason.action or check) for reason in reading.reasons]
     if not reasons:
         # For Cursor no login is matched, and checking the account in T3 would not bring back its own limits.
         reasons = [Reason("T3", "source_failed", "no limits of Cursor's own") if provider == "cursor"
                    else Reason("T3", "login_not_matched", login, check)]
-    return replace(empty, reasons=tuple(reasons[:1])), None
+    return replace(empty, reasons=tuple(reasons[:1]))
 
 
 def cpa_accounts(usage, driver, cpa, sources, empty, entry, models, now):
@@ -415,12 +438,12 @@ def cpa_accounts(usage, driver, cpa, sources, empty, entry, models, now):
     return tuple(found.values())
 
 
-def pool_reading(usage, empty, cpa, sources, table, models, now):
-    """`empty`, the reading of an account pool, filled with its accounts behind the CPA at (host, port) `cpa`."""
+def cpa_reading(usage, empty, sources, table, models, now):
+    """`empty`, the reading of a login behind a CPA, filled with the accounts there."""
     def unknown(code, detail=None, action=None):
         return replace(empty, reasons=(Reason("T3", code, detail, action),))
 
-    provider = empty.provider
+    provider, cpa = empty.provider, empty.cpa
     driver, entry = t3_driver(provider, table), table.get("providers", {}).get(provider, {})
     if usage is None or driver is None:
         return replace(empty, reasons=(NO_SOURCE,))
@@ -437,66 +460,79 @@ def pool_reading(usage, empty, cpa, sources, table, models, now):
         action = ("Check the CPA source in T3, and whether CPA was updated to a release without `v0`. Then plan again."
                   if "HTTP 404" in statuses else "Check the CPA source in T3, then plan again.")
         return unknown("cpa_not_readable", ", ".join(statuses) or f"no {provider} account from it", action)
-    pool = replace(empty, accounts=found)
+    login = replace(empty, accounts=found)
     unread = [account for account in found if not account.limits]
     if not unread:
-        return pool
+        return login
     if len(unread) == len(found) and all(account.read_at for account in unread):
-        return replace(pool, reasons=max(unread, key=lambda account: account.read_at).reasons)
+        return replace(login, reasons=max(unread, key=lambda account: account.read_at).reasons)
     # An account that answered minutes ago only had a reset since: its sign-in works.
     recent = all(account.read_at and now - account.read_at <= T3_MAX_AGE for account in unread)
     action = (USAGE_PAGE if recent else "Check that account's sign-in in CPA." if len(unread) == 1
               else "Check those accounts' sign-ins in CPA.")
     detail = f"{len(unread)} of {len(found)} account{'' if len(found) == 1 else 's'}"
-    return replace(pool, reasons=(Reason("T3", "account_not_readable", detail, action),))
+    return replace(login, reasons=(Reason("T3", "account_not_readable", detail, action),))
 
 
-def find_pools(logins, excluded):
-    """{(provider, name) of each login behind a CPA: (the CPA's (host, port), the empty reading of its account pool)},
-    with None for a login on which no worker starts: one that is excluded, or that comes after another of its pool."""
-    behind = {}
+def main_name(provider):
+    """What --exclude-account calls the provider's main login, which can be without a T3 instance."""
+    return f"{provider}-main"
+
+
+def pool_logins(readings, excluded=()):
+    """{provider: its one candidate}, from the readings of all logins: the account pool `<provider>-pool`, or the
+    reading of the only login when that is a direct one. Logins in `excluded` are left out, and so is a provider that
+    has its pool's name there or no login left."""
+    providers = {}
+    for reading in sorted(readings, key=lambda reading: not reading.main):
+        provider = reading.provider
+        names = {f"{provider}-pool", reading.account, *([main_name(provider)] if reading.main else [])}
+        logins = providers.setdefault(provider, [])
+        # Two logins behind one CPA use the same accounts, so the first one stands for both.
+        if names.isdisjoint(excluded) and not (reading.cpa and any(login.cpa == reading.cpa for login in logins)):
+            logins.append(reading)
+    return {provider: logins[0] if len(logins) == 1 and not logins[0].cpa else
+            Reading(provider, None, False, pool=f"{provider}-pool", accounts=mark_shared(logins))
+            for provider, logins in providers.items() if logins}
+
+
+def mark_shared(logins):
+    """The logins, with each account behind a CPA marked that is also a direct login or behind an earlier CPA."""
+    seen = {who for login in logins for who in login.identities}
+    marked = []
     for login in logins:
-        cpa = accounts.cpa_endpoint(login)
-        if cpa:
-            behind.setdefault(login.provider, {}).setdefault(cpa, []).append(login)
-    pools = {}
-    for provider, cpas in behind.items():
-        hosts = [host for host, _ in cpas]
-        for (host, port), members in cpas.items():
-            where = "" if len(cpas) == 1 else f"-{host}" if hosts.count(host) == 1 else f"-{host}:{port}"
-            pools.update({(provider, login.name): None for login in members})
-            start = next((login for login in members if login.name not in excluded), None)
-            if start:
-                pools[provider, start.name] = (host, port), Reading(provider, start.name, start.main, source="T3",
-                                                                    pool=f"{provider}-pool{where}")
-    return pools
+        marked.append(replace(login, accounts=tuple(replace(account, shared=not seen.isdisjoint(account.identities))
+                                                    for account in login.accounts)))
+        seen.update(who for account in login.accounts for who in account.identities)
+    return tuple(marked)
 
 
 def fall_back(first, second):
     """The reading that counts, T3's or else quota-axi's (each None when that source was not tried), with the reasons
-    of every source that gave none."""
-    if first is None or second is None or first.limits:
+    of every source that gave none. Both sources' identities count when both numbers are valid."""
+    if first is None or second is None:
         return first or second
+    if first.limits:
+        return replace(first, identities=first.identities + second.identities)
     return replace(second, reasons=(*first.reasons, *(second.reasons or [Reason(second.source, "source_failed")])))
 
 
-def read_live(settings_path, models, table, excluded=()):
+def read_live(settings_path, models, table):
     """(readings, notes) for the providers in `models`, which maps each to its candidate models: one reading for the
-    main login if it has one, also when it is unreadable, and one for each extra T3 instance, or one for all logins
-    behind the same CPA. No pool starts on a login in `excluded`."""
+    main login if it has one, also when it is unreadable, and one for each extra T3 instance with another login."""
     found, notes = accounts.load_accounts(settings_path)
     found = found or []
-    mains = {provider: accounts.main_login(provider, found) for provider in models}
+    mains = {provider: accounts.main_login(provider, found) for provider in sorted(models)}
     mains = {provider: login for provider, login in mains.items() if login}
+    logins = [*mains.values(), *(login for login in found if not login.main and login.provider in models)]
     # T3 does not show the terminal's agy login.
     in_t3 = {provider for provider in models if t3_driver(provider, table)
              and not (provider == "agy" and "agy" in mains)}
-    pools = find_pools([*mains.values(), *(a for a in found if not a.main and not a.refused and a.provider in models)],
-                       excluded)
-    sources = accounts.load_sources(settings_path) if pools else {}
+    cpas = {(login.provider, login.name): accounts.cpa_endpoint(login) for login in logins}
+    sources = accounts.load_sources(settings_path) if any(cpas.values()) else {}
     # Nothing but T3 can read a login behind a CPA.
-    asked = sorted(provider for provider in mains if has_source(provider, table)
-                   and (provider, mains[provider].name) not in pools)
+    asked = [provider for provider, login in mains.items() if has_source(provider, table)
+             and not cpas[provider, login.name]]
     with ThreadPoolExecutor(max_workers=1) as pool:
         t3 = pool.submit(read_t3) if in_t3 else None
         # --full carries the limits' lengths and the reading times.
@@ -504,73 +540,55 @@ def read_live(settings_path, models, table, excluded=()):
                         else ({}, None))
     usage = t3.result() if t3 else None
     now = datetime.now(timezone.utc)
-
-    def from_t3(provider, name, main):
-        if usage is None or provider not in in_t3:
-            return None, None
-        return t3_reading(usage, provider, name, main, table, models[provider], now)
-
-    def from_pool(login):
-        if pools[login]:
-            cpa, empty = pools[login]
-            readings.append(pool_reading(usage, empty, cpa, sources, table, models[empty.provider], now))
-
-    readings, seen, main_rows = [], {}, {}
+    main_rows = {}
     for row in rows_of(doc, asked):
         # quota-axi's own extra lanes are unavailable to workers.
         main_rows.setdefault(row["provider"], row)
-    for provider in sorted(mains):
-        name = mains[provider].name
-        if (provider, name) in pools:
-            from_pool((provider, name))
+
+    def read(login):
+        provider, name = login.provider, login.name
+        if login.refused:
+            return Reading(provider, name, False, source="T3", startable=False,
+                           reasons=(Reason("T3", "login_not_found", action=SIGN_IN_T3),))
+        if cpas[provider, name]:
+            empty = Reading(provider, name, login.main, source="T3", cpa=cpas[provider, name])
+            return cpa_reading(usage, empty, sources, table, models[provider], now)
+        first = second = None
+        if usage and provider in in_t3:
+            first = t3_reading(usage, provider, name, login.main, table, models[provider], now)
+        if login.main and provider in asked:
+            second = live_reading(provider, main_rows.get(provider), doc.get("generatedAt"), name, True, problem)
+        elif not login.main and has_source(provider, table) and not (first and first.limits):
+            second = extra_reading(login)
+        return fall_back(first, second)
+
+    readings, seen = [], {}
+    for login in logins:
+        reading = read(login)
+        if reading is None:
             continue
-        reading, who = from_t3(provider, name, True)
-        known = [who]
-        if provider in asked:
-            row = main_rows.get(provider)
-            second = live_reading(provider, row, doc.get("generatedAt"), name, True, problem)
-            known.append(identity(row) if second.limits else None)
-            reading = fall_back(reading, second)
-        for who in filter(None, known):
-            seen.setdefault(who, name or "the main login")
-        if reading:
-            readings.append(replace(reading, login=accounts.TERMINAL_LOGIN) if provider == "agy" else reading)
-    for account in found:
-        if account.main or account.provider not in models:
+        same = next((seen[who] for who in reading.identities if who in seen), None)
+        if same and not login.main:
+            notes.append(f"{login.name}: same login as {same}, merged")
             continue
-        if account.refused:
-            readings.append(Reading(account.provider, account.name, False, source="T3", startable=False,
-                                    reasons=(Reason("T3", "login_not_found", action=SIGN_IN_T3),)))
-        elif (account.provider, account.name) in pools:
-            from_pool((account.provider, account.name))
-        else:
-            reading, who = from_t3(account.provider, account.name, False)
-            readable = reading is not None and bool(reading.limits)
-            if not readable and has_source(account.provider, table):
-                second, who = extra_reading(account)
-                readable = not second.reasons
-                reading = fall_back(reading, second)
-            if readable and who in seen:
-                notes.append(f"{account.name}: same login as {seen[who]}, merged")
-                continue
-            if who and reading.limits:
-                seen[who] = account.name
-            if reading:
-                readings.append(reading)
+        if reading.limits:
+            for who in reading.identities:
+                seen.setdefault(who, login.name or "the main login")
+        terminal = login.main and login.provider == "agy"
+        readings.append(replace(reading, login=accounts.TERMINAL_LOGIN) if terminal else reading)
     return readings, notes
 
 
-def extra_reading(account):
-    """(quota-axi's reading of an extra account, its identity or None)."""
-    argv = ["quota-axi", "--provider", account.provider]
-    if account.provider == "agy":
-        doc, problem = call([*argv, "--full", "--json"], "providers", login_folder=account.home)
+def extra_reading(login):
+    """quota-axi's reading of a login that is not the main one."""
+    argv = ["quota-axi", "--provider", login.provider]
+    if login.provider == "agy":
+        doc, problem = call([*argv, "--full", "--json"], "providers", login_folder=login.home)
     else:
         doc, problem = call([*argv, "--profile-only", "--full", "--json"], "providers",
-                            env={**os.environ, accounts.HOME_VARS[account.provider]: account.home})
-    row = next(rows_of(doc, [account.provider]), None)
-    reading = live_reading(account.provider, row, doc.get("generatedAt"), account.name, False, problem, account.home)
-    return reading, identity(row) if row else None
+                            env={**os.environ, accounts.HOME_VARS[login.provider]: login.home})
+    row = next(rows_of(doc, [login.provider]), None)
+    return live_reading(login.provider, row, doc.get("generatedAt"), login.name, False, problem, login.home)
 
 
 def expect(condition, problem):
@@ -698,9 +716,9 @@ def spend_priority(limits, read_at):
 
 
 def rate(reading, provider, model, floor):
-    """The Rating of `model` on the account or account pool of `reading`; reading None means unknown quota."""
-    if reading and reading.pool:
-        return rate_pool([rate(account, provider, model, floor) for account in reading.accounts])
+    """The Rating of `model` on the login or account pool of `reading`; reading None means unknown quota."""
+    if reading and reading.accounts:
+        return rate_pool([rate(account, provider, model, floor) for account in reading.counted])
     limits = list(applying(reading.limits, provider, model)) if reading else []
     if not limits:
         return Rating()
@@ -712,8 +730,8 @@ def rate(reading, provider, model, floor):
 
 
 def rate_pool(ratings):
-    """The Rating of an account pool from those of its accounts. Unknown accounts are left out, but a pool is spent only
-    when every account is known to be."""
+    """The Rating of several accounts together, from their own ones. Unknown accounts are left out, but together they
+    are spent only when every account is known to be."""
     known = [rating for rating in ratings if rating.left is not None]
     usable = [rating for rating in known if not rating.spent]
     if not usable:
@@ -727,9 +745,43 @@ def rate_pool(ratings):
                   unrated=None if priorities else best.unrated)
 
 
+def is_read(reading, provider, model):
+    """Whether this account has a limit that counts for the model."""
+    return next(applying(reading.limits, provider, model), None) is not None
+
+
+def unread(reading, provider, models):
+    """The logins of `reading` with unknown quota for one of the models, or with an account behind a CPA that has it."""
+    def known(login, model):
+        return any(is_read(account, provider, model) for account in login.counted)
+
+    return [login for login in reading.logins
+            if login.cpa and login.reasons or not all(known(login, model) for model in models)]
+
+
 def explain_unknown(reading, provider, models):
-    """Return the reasons, one per source, and one action for the models whose quota is unknown: T3's when T3 answered,
-    else that of the last source."""
+    """(reasons, action, counts) for the models whose quota is unknown on a login or on part of an account pool.
+
+    With several logins each reason names its login, and the action joins those of the logins. `counts` has the number
+    of accounts of a pool and how many of them were read."""
+    logins = unread(reading, provider, models)
+    reasons, actions = [], []
+    for login in logins:
+        found, action = explain_login(login, provider, models)
+        name = {"login": login.account or login.login or "main login"} if len(reading.logins) > 1 else {}
+        reasons += [{**reason, **name} for reason in found]
+        actions.append(action)
+    if not reading.pool:
+        return reasons, actions[0], {}
+    accounts_shown = [account for account in reading.counted if not account.cpa]
+    read = sum(all(is_read(account, provider, model) for model in models) for account in accounts_shown)
+    return (reasons, " ".join(dict.fromkeys(filter(None, actions))) or None,
+            {"accounts": len(accounts_shown), "accountsRead": read})
+
+
+def explain_login(reading, provider, models):
+    """The reasons, one per source, and one action for the models whose quota is unknown on this login: T3's when T3
+    answered, else that of the last source."""
     reasons = [replace(reason, detail=f"no limit that counts for {', '.join(models)}")
                if reason.code == "source_failed" and reason.detail is None else reason
                for reason in reading.reasons or [Reason(reading.source, "source_failed")]]
@@ -761,6 +813,14 @@ def unknown_lines(entries):
         roles = ", ".join(entry["chosenFor"])
         choice = f"chosen: {roles}" if roles else "not chosen"
         what = "pool" if "pool" in entry else "provider"
-        explanation = "; ".join(REASON_TEXTS[reason["code"]].format(what=what, **reason) for reason in entry["reasons"])
+        parts, named = [], None
+        for reason in entry["reasons"]:
+            text = REASON_TEXTS[reason["code"]].format(what=what, **reason)
+            login = reason.get("login")
+            parts.append(f"{login}: {text}" if login and login != named else text)
+            named = login
+        missing = entry.get("accounts", 0) - entry.get("accountsRead", 0)
+        if named and missing:
+            parts.insert(0, f"{missing} of {entry['accounts']} accounts could not be read")
         action = f" {entry['action']}" if entry["action"] else ""
-        yield f"    {who} ({choice}): {explanation}.{action}"
+        yield f"    {who} ({choice}): {'; '.join(parts)}.{action}"

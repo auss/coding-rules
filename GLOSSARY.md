@@ -35,7 +35,7 @@ A separate model session the orchestrator assigns a bounded piece of work to.
 _Avoid_: child, subagent, delegate
 
 **Account**:
-One subscription login a harness can run workers on, with its own quota; a harness may have several. Two places that hold the same login are one account. A worker planned on an account, rather than on an account pool, starts on that account or not at all.
+One subscription login a harness can run workers on, with its own quota; a harness may have several. Two places that hold the same login are one account. A worker starts on the account that the launch plan names or not at all.
 _Avoid_: profile, home, lane, instance (when meaning the login)
 
 **Stored login**:
@@ -47,7 +47,7 @@ The login that `agy` uses in the owner's terminal. Workers use it only when T3 h
 _Avoid_: main login (for agy), default account
 
 **Account pool**:
-Several accounts of one provider behind a proxy that picks the account for each request. A worker is planned on the pool, never on one of its accounts.
+All accounts of one provider together, when there are several, each used directly or through a proxy that picks the account for each request. A worker is planned on the pool, and the scripts choose the login it starts on.
 _Avoid_: proxy account, shared account
 
 **Model family**:

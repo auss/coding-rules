@@ -363,9 +363,9 @@ class T3QuotaTests(T3Harness):
         plan = self.plan("--exclude-model", "glm-5.3-flash", "scout")
         self.assertEqual(plan["workers"][0]["quotaRemaining"], 40)
         self.axi(raw_row("agy", status="auth_required"))
-        [entry] = [entry for entry in self.plan("--exclude-model", "glm-5.3-flash", "scout")["unknownQuota"]
-                   if "account" not in entry]
-        self.assertEqual((entry["reasons"], entry["action"]), ([SIGN_IN], "Run `agy login`, then plan again."))
+        [entry] = self.plan("--exclude-model", "glm-5.3-flash", "scout")["unknownQuota"]
+        self.assertEqual(entry["reasons"][0], {**SIGN_IN, "login": "agy terminal login"})
+        self.assertTrue(entry["action"].startswith("Run `agy login`, then plan again."), entry["action"])
 
     def test_t3_is_not_started_when_it_covers_no_provider_in_use(self):
         self.plan("scout", override={"families": ["gemini", "glm"]})
@@ -405,13 +405,14 @@ class T3QuotaTests(T3Harness):
         self.t3(t3_row("codex", "codex_covered", window("secondary", 80), checked_at="2026-12-24T09:00:00Z"))
         self.axi_profile(".codex-covered", raw_row("codex", status="auth_required"))
         plan = self.plan("implementer-hard")
-        entries = {e.get("account"): e for e in plan["unknownQuota"]}
-        self.assertEqual((entries["codex_covered"]["reasons"], entries["codex_covered"]["action"]),
-                         ([{"source": "T3", "code": "old_number", "detail": "3 hours old"}, SIGN_IN], USAGE_PAGE))
-        self.assertEqual((entries["codex_other"]["reasons"], entries["codex_other"]["action"]),
-                         ([{"source": "T3", "code": "login_not_matched", "detail": "codex_other"},
-                           failed("quota-axi", "exit code 1")],
-                          "Check the account codex_other in T3, then plan again."))
+        [entry] = plan["unknownQuota"]
+        self.assertEqual((entry["accounts"], entry["accountsRead"]), (3, 1))
+        self.assertEqual(entry["reasons"], [
+            {"source": "T3", "code": "old_number", "detail": "3 hours old", "login": "codex_covered"},
+            {**SIGN_IN, "login": "codex_covered"},
+            {"source": "T3", "code": "login_not_matched", "detail": "codex_other", "login": "codex_other"},
+            {**failed("quota-axi", "exit code 1"), "login": "codex_other"}])
+        self.assertEqual(entry["action"], f"{USAGE_PAGE} Check the account codex_other in T3, then plan again.")
 
     def test_same_login_in_two_folders_is_one_account_whichever_source_read_it(self):
         self.instances({"codex": {"driver": "codex"},

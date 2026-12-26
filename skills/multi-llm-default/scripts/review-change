@@ -22,10 +22,12 @@ A lone reviewer needs no approval. Exit codes:
      references/review.md missing or broken
   3  the owner must decide: no reviewer at all, or the chosen reviewer (including same-family fallback)
      fails the capacity check
-  4  the reviewer's account was refused (launch-worker): an infrastructure failure; rerun with
-     --exclude-account <account> to plan another reviewer
-  other: the reviewer's own exit code (124 on timeout); when its account pool is spent, rerun with
-     --exclude-account <pool>, e.g. codex-pool
+  4  the reviewer's login was refused (launch-worker): an infrastructure failure; rerun with
+     --exclude-account <account> to plan another login or reviewer
+  other: the reviewer's own exit code (124 on timeout); when its login ran out, rerun with
+     --exclude-account <account> too
+The reviewer starts on a login of its provider's account pool that plan-workers chose. --exclude-account takes that
+login's account, <provider>-main for the main login, or the pool's name, e.g. codex-pool, to skip the whole provider.
 With --plan-only nothing starts: it prints JSON with the reviewer, reviewerFallback (from the plan),
 the brief file, the skill (name, path and version), unknownQuota and notes, for harnesses such as T3 Code
 that start the reviewer with their own tool.
@@ -142,7 +144,8 @@ def main():
     ap.add_argument("--roles", help="role table (default: plan-workers' default)")
     ap.add_argument("--quota", default="live")
     ap.add_argument("--exclude-account", action="append", default=[],
-                    help="skip this account, e.g. one that was refused, or this account pool, e.g. codex-pool")
+                    help="skip this login, e.g. codex_2 or codex-main after it was refused, or a whole provider, "
+                         "e.g. codex-pool")
     ap.add_argument("--settings", help="T3 settings file with the worker accounts (default: plan-workers' default)")
     args = ap.parse_args()
 

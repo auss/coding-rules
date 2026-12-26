@@ -569,13 +569,17 @@ class QuotaTests(QuotaHarness):
         ]}
         p_not = self.plan("implementer-hard", quota_data=q_not_picked)
         self.assertEqual(p_not["workers"][0]["model"], "claude-sonnet-5-6")
+        # The spent login does not count beside another one, so only the pool's own problem is noted.
+        self.assertFalse(any("mystery_spent" in n for n in p_not["notes"]), p_not["notes"])
+        q_spent = {"providers": [q_not_picked["providers"][0], q_not_picked["providers"][2]]}
+        p_spent = self.plan("implementer-hard", quota_data=q_spent)
         self.assertTrue(
             any("implementer-hard" in n and "gpt-6.2-sol" in n and "mystery_spent is at 0%" in n
-                for n in p_not["notes"]),
-            p_not["notes"],
+                for n in p_spent["notes"]),
+            p_spent["notes"],
         )
         self.assertTrue(
-            any("implementer-hard" in n and "gpt-6.2-sol on codex_2" in n and "mystery_low" in n
+            any("implementer-hard" in n and "gpt-6.2-sol on codex-pool" in n and "mystery_low" in n
                 for n in p_not["notes"]),
             p_not["notes"],
         )
@@ -807,23 +811,18 @@ class QuotaTests(QuotaHarness):
         self.assertEqual(w["quotaRemaining"], 65)
         self.assertNotIn("account", w)
         self.assertFalse(any("quota read failed" in n for n in plan["notes"]), plan["notes"])
-        by_account = {e.get("account"): e for e in plan["unknownQuota"]}
-        self.assertEqual(by_account["codex_missing"], {
+        self.assertEqual(plan["unknownQuota"], [{
             "provider": "codex",
-            "account": "codex_missing",
+            "pool": "codex-pool",
             "candidateFor": ["implementer-hard"],
-            "chosenFor": [],
-            "reasons": [{"source": "quota-axi", "code": "source_failed", "detail": "exit code 1"}],
-            "action": "Plan again later.",
-        })
-        self.assertEqual(by_account["codex_expired"], {
-            "provider": "codex",
-            "account": "codex_expired",
-            "candidateFor": ["implementer-hard"],
-            "chosenFor": [],
-            "reasons": [{"source": "quota-axi", "code": "sign_in_required", "detail": None}],
-            "action": "Sign in to codex again, then plan again.",
-        })
+            "chosenFor": ["implementer-hard"],
+            "reasons": [
+                {"source": "quota-axi", "code": "source_failed", "detail": "exit code 1", "login": "codex_missing"},
+                {"source": "quota-axi", "code": "sign_in_required", "detail": None, "login": "codex_expired"}],
+            "action": "Plan again later. Sign in to codex again, then plan again.",
+            "accounts": 3,
+            "accountsRead": 1,
+        }])
 
     def test_live_stale_or_unrecognized_extra_status_is_noted_without_quoting_it(self):
         self.settings.write_text(json.dumps({
@@ -855,11 +854,14 @@ class QuotaTests(QuotaHarness):
                 self.assertFalse(any("quota read failed" in n for n in plan["notes"]), plan["notes"])
                 self.assertEqual(plan["unknownQuota"], [{
                     "provider": "codex",
-                    "account": "codex_extra",
+                    "pool": "codex-pool",
                     "candidateFor": ["implementer-hard"],
-                    "chosenFor": [],
-                    "reasons": [{"source": "quota-axi", "code": "source_failed", "detail": detail}],
+                    "chosenFor": ["implementer-hard"],
+                    "reasons": [{"source": "quota-axi", "code": "source_failed", "detail": detail,
+                                 "login": "codex_extra"}],
                     "action": "Plan again later.",
+                    "accounts": 2,
+                    "accountsRead": 1,
                 }])
 
     def test_live_native_quota_axi_extra_lanes_never_shadow_t3_instance(self):
@@ -929,7 +931,8 @@ class QuotaTests(QuotaHarness):
         plan = self.plan("--exclude-model", "glm-5.3-flash", "scout")
         [w] = plan["workers"]
         self.assertNotIn("account", w)
-        self.assertEqual({e["account"]: e["reasons"][0]["code"] for e in plan["unknownQuota"]},
+        [entry] = plan["unknownQuota"]
+        self.assertEqual({reason["login"]: reason["code"] for reason in entry["reasons"]},
                          {"agy_main": "login_not_found", "agy_work": "login_not_found"})
 
     def test_live_failing_quota_axi_gives_note_and_does_not_stop_plan(self):

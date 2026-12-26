@@ -1,4 +1,5 @@
-"""Worker accounts: each enabled T3 provider instance is one login of a provider.
+"""Worker accounts: each enabled T3 provider instance is one login of a provider, and all logins of one provider form
+its account pool (see quota.py).
 
 An Antigravity instance is told apart by its name: T3 stores its login in a folder named after it, beside the settings
 file. It has no main login among them; the terminal's own agy login counts only when none of them can be used.
