@@ -10,6 +10,7 @@ import ctypes
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -52,8 +53,12 @@ class TestFile:
             problem = f"killed by signal {-code}"
         elif code:
             problem = f"exit code {code}"
+        elif not tests:
+            problem = "ran no test"
+        elif not re.search(r"^Ran \d+ tests? in [\d.]+s\n\nOK\b", text, re.MULTILINE):
+            problem = "ended without a result"  # a test can end the process with exit code 0
         else:
-            problem = "" if tests else "ran no test"
+            problem = ""
         line = f"{'FAIL' if problem else 'ok':4} {self.name:32} {count(tests, 'test'):>9} {seconds:6.1f} s"
         print(f"{line}  {problem}\n{text.rstrip()}\n" if problem else line)
         return tests, not problem
@@ -80,14 +85,14 @@ def descendants():
     """The ids of all processes running below this one. Empty when there is no ps."""
     try:
         # In its own session, so that Ctrl-C in the terminal does not end it.
-        with subprocess.Popen(["/bin/ps", "-A", "-o", "pid=,ppid=,stat="], stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        with subprocess.Popen([shutil.which("ps") or "/bin/ps", "-A", "-o", "pid=,ppid=,stat="],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                               start_new_session=True) as ps:
             rows = [line.split() for line in ps.communicate()[0].splitlines()]
     except OSError:
         return set()
     children = {}
-    for pid, parent, state in rows:
+    for pid, parent, state in (row for row in rows if len(row) == 3):
         if not state.startswith("Z") and int(pid) != ps.pid:
             children.setdefault(int(parent), set()).add(int(pid))
     found, waiting = set(), [os.getpid()]

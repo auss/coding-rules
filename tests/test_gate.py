@@ -71,7 +71,7 @@ class Gate(unittest.TestCase):
         self.assertRegex(out.out, r"(?m)^ok   test_two\.py\s+2 tests\s+\d+\.\d s$")
         self.assertRegex(out.out.splitlines()[-1], r"^3 tests in 2 files, \d+\.\d s, \d+ jobs?$")
         # Without --jobs: at most 4, and at most half of the CPUs.
-        self.assertEqual(int(out.out.split()[-2]), max(1, min(4, os.cpu_count() // 2)))
+        self.assertEqual(int(out.out.split()[-2]), max(1, min(4, (os.cpu_count() or 1) // 2)))
         self.assertNotIn("quiet", out.out)
 
     def test_a_failing_file_fails_the_gate_and_shows_its_whole_output(self):
@@ -99,6 +99,13 @@ class Gate(unittest.TestCase):
         self.assert_failed(out, "test_exit.py", 0)
         self.assert_failed(out, "test_empty.py", 0)
         self.assertIn("ran no test", out.out)
+
+    def test_a_file_that_ends_before_its_result_fails_the_gate(self):
+        self.add("test_early.py", "def test_it(self):\n        print('Ran 1 test in 0.001s', flush=True)\n"
+                                  "        os._exit(0)")
+        out = self.gate()
+        self.assert_failed(out, "test_early.py", 1)
+        self.assertIn("ended without a result", out.out)
 
     def test_a_file_killed_by_a_signal_fails_the_gate(self):
         self.add("test_killed.py", "def test_it(self):\n        os.kill(os.getpid(), signal.SIGKILL)")
