@@ -20,6 +20,9 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 GATE = "uv run --no-project --python 3.9 --with-requirements requirements-dev.txt python bin/gate"
 PR_SET_CHILD_SUBREAPER = 36
+# What a machine must not bring into the tests: its global git config, whose hooks would judge the commits of test
+# repositories, and the cache that Apple's Python writes to ~/Library, also in a test's home folder.
+TEST_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "PYTHONDONTWRITEBYTECODE": "1"}
 
 try:
     import jsonschema
@@ -40,7 +43,8 @@ class TestFile:
         with self.output.open("wb") as output:
             self.process = subprocess.Popen(
                 [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", path.name],
-                cwd=root, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+                cwd=root, env={**os.environ, **TEST_ENV}, stdin=subprocess.DEVNULL, stdout=output,
+                stderr=subprocess.STDOUT, start_new_session=True)
 
     def report(self):
         """Print the result of the finished file. Returns its number of tests and whether it passed."""

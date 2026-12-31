@@ -422,10 +422,12 @@ record["children"] = [subprocess.Popen([sys.executable, "-c", code], start_new_s
 
     def test_children_are_stopped_before_the_copy_is_removed(self):
         # They keep writing a login, so one that outlives the removal leaves a copy.
-        for label, args, env, code in (("timeout", ("--timeout", "2"), {"FAKE_SLEEP": "60"}, 124),
-                                       ("success", (), {}, 0)):
+        # Outside Linux, one that left the group of a worker that has ended is not found (ADR 0018).
+        found = self.CHILDREN if sys.platform == "linux" else self.CHILDREN.replace("(False, True)", "(False,)")
+        for label, args, env, code, children in (
+                ("timeout", ("--timeout", "2"), {"FAKE_SLEEP": "60"}, 124, self.CHILDREN), ("success", (), {}, 0, found)):
             with self.subTest(case=label):
-                out = self.launch("antigravity", *args, FAKE_DO=self.CHILDREN, **env)
+                out = self.launch("antigravity", *args, FAKE_DO=children, **env)
                 self.assertEqual(out.returncode, code, out.stderr)
                 self.assert_stopped(self.started()["children"])
                 time.sleep(0.1)
