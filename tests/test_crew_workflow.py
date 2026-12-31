@@ -1074,6 +1074,8 @@ class CrewWorkflowTest(unittest.TestCase):
             pr_waits=[{"state": "open", "checks": "passing"}],
         )
         self.assertEqual(result["outcome"], "completed", result)
+        # Lists of runs show only the title, so it says which project the run is about.
+        self.assertRegex(result["titles"][0], r"\ACrew: repo: \S")
         merge_cards = self.q.merge_cards()
         self.assertEqual(len(merge_cards), 1, self.q.sent_cards())
 
