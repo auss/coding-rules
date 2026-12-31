@@ -134,7 +134,7 @@ A worker run that ended on quota, rate limits, or a provider error rather than o
 _Avoid_: worker failure (when the cause is quota)
 
 **Cooking page**:
-The page that `frontend/` adds to T3 Code's desktop app: workflow runs, threads, and pull requests from every connected computer, in the groups Needs you, Running, and Recent.
+The page that `frontend/` adds to T3 Code's desktop app: workflow runs and threads from every connected computer, in the groups Needs you, Running, and Recent.
 _Avoid_: dashboard, status page
 
 ## Improvement

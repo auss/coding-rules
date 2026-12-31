@@ -1,9 +1,7 @@
 // Every decision of the Cooking page. Type-only imports: tests load this file without T3.
-import type { EnvironmentPullRequestEntry } from "@t3tools/client-runtime/pull-request-list-merge";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { ThreadListStatus } from "@t3tools/client-runtime/state/thread-status";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { PullRequestListResult } from "@t3tools/contracts/pullRequest";
 import type { WorkflowQuestion, WorkflowRun } from "@t3tools/contracts/workflow";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -11,7 +9,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 export const COOKING_GROUPS = ["needsYou", "running", "recent"] as const;
 export type CookingGroup = (typeof COOKING_GROUPS)[number];
 
-export const COOKING_SOURCES = ["workflow", "thread", "pullRequest"] as const;
+export const COOKING_SOURCES = ["workflow", "thread"] as const;
 export type CookingSource = (typeof COOKING_SOURCES)[number];
 
 export type CookingStatus =
@@ -30,25 +28,11 @@ export type CookingStatus =
   | "done"
   | "stopped"
   | "skipped"
-  | "cancelled"
-  | "checksFailing"
-  | "checksPending"
-  | "checksPassing"
-  | "open"
-  | "merged"
-  | "closed";
+  | "cancelled";
 
 export type CookingTarget =
   | { readonly kind: "workflow"; readonly runId: string }
-  | { readonly kind: "thread"; readonly threadId: EnvironmentThreadShell["id"] }
-  | {
-      readonly kind: "pullRequest";
-      readonly projectId: EnvironmentPullRequestEntry["projectId"];
-      readonly host: string;
-      readonly repository: string;
-      readonly number: number;
-      readonly open: boolean;
-    };
+  | { readonly kind: "thread"; readonly threadId: EnvironmentThreadShell["id"] };
 
 export interface CookingRow {
   readonly key: string;
@@ -61,7 +45,6 @@ export interface CookingRow {
   readonly status: CookingStatus;
   /** What the age counts from and the order goes by. */
   readonly since: string;
-  readonly dependabot: boolean;
   readonly target: CookingTarget;
 }
 
@@ -112,43 +95,10 @@ export interface CookingThread {
   readonly underParent: boolean;
 }
 
-export type CookingPullRequest = Pick<
-  EnvironmentPullRequestEntry,
-  | "projectId"
-  | "host"
-  | "repository"
-  | "number"
-  | "title"
-  | "url"
-  | "author"
-  | "state"
-  | "checksState"
-  | "updatedAt"
-  | "observedAt"
->;
-
-/** One answer of one computer. Merged answers no longer tell whose they are, or how old. */
-export interface CookingPullRequestRead {
-  readonly environmentId: EnvironmentId;
-  readonly state: "open" | "all";
-  /** When the answer came, in milliseconds. */
-  readonly observedAt: number;
-  readonly result: Pick<PullRequestListResult, "truncated" | "nextCursors"> & {
-    readonly entries: ReadonlyArray<CookingPullRequest>;
-    readonly errors: ReadonlyArray<
-      Pick<PullRequestListResult["errors"][number], "projectId" | "projectTitle" | "message">
-    >;
-    readonly providers: ReadonlyArray<
-      Pick<PullRequestListResult["providers"][number], "host" | "configured" | "detail">
-    >;
-  };
-}
-
 export interface CookingInput {
   readonly now: number;
   readonly workflows: ReadonlyArray<CookingWorkflows>;
   readonly threads: ReadonlyArray<CookingThread>;
-  readonly pullRequests: ReadonlyArray<CookingPullRequestRead>;
 }
 
 type Placement = Pick<CookingRow, "group" | "status" | "since">;
@@ -211,7 +161,6 @@ function workflowRows(
     environmentId,
     title,
     place,
-    dependabot: false,
     target: { kind: "workflow", runId },
   });
   const listed = new Set(runs.map((run) => run.runId));
@@ -312,84 +261,9 @@ function threadRow(thread: CookingThread, now: number): CookingRow[] {
       environmentId: shell.environmentId,
       title: shell.title,
       place: thread.project,
-      dependabot: false,
       target: { kind: "thread", threadId: shell.id },
     },
   ];
-}
-
-function placePullRequest(entry: CookingPullRequest, now: number): Placement | null {
-  const since = entry.updatedAt;
-  if (entry.state === "open" && entry.checksState === "failing") {
-    return { group: "needsYou", status: "checksFailing", since };
-  }
-  if (entry.state === "open" && entry.checksState === "pending") {
-    return { group: "running", status: "checksPending", since };
-  }
-  if (!isRecent(since, now)) return null;
-  if (entry.state !== "open") return { group: "recent", status: entry.state, since };
-  return {
-    group: "recent",
-    status: entry.checksState === "passing" ? "checksPassing" : "open",
-    since,
-  };
-}
-
-const isDependabot = (login: string | undefined) =>
-  login !== undefined && /^(app\/)?dependabot(\[bot\])?$/i.test(login);
-
-interface ReadPullRequest {
-  readonly read: CookingPullRequestRead;
-  readonly entry: CookingPullRequest;
-}
-
-function isNewer(next: ReadPullRequest, held: ReadPullRequest): boolean {
-  const age = Date.parse(next.entry.updatedAt) - Date.parse(held.entry.updatedAt);
-  if (age !== 0) return age > 0;
-  // A check that ends does not change `updatedAt`. One server's own stamps are right even when
-  // an answer came late. Clocks of two servers can differ, and older servers have no stamps.
-  const [nextAt, heldAt] = [next.entry.observedAt, held.entry.observedAt];
-  const sameClock = next.read.environmentId === held.read.environmentId;
-  return sameClock && nextAt !== undefined && heldAt !== undefined
-    ? nextAt > heldAt
-    : next.read.observedAt > held.read.observedAt;
-}
-
-function pullRequestRows(reads: ReadonlyArray<CookingPullRequestRead>, now: number): CookingRow[] {
-  // The open and the latest pull requests are two reads, so one can be in both.
-  const newest = new Map<string, ReadPullRequest>();
-  for (const read of reads) {
-    for (const entry of read.result.entries) {
-      const held = newest.get(entry.url);
-      if (held === undefined || isNewer({ read, entry }, held)) {
-        newest.set(entry.url, { read, entry });
-      }
-    }
-  }
-  return [...newest.values()].flatMap(({ read: { environmentId }, entry }) => {
-    const placement = placePullRequest(entry, now);
-    if (placement === null) return [];
-    const { projectId, host, repository, number } = entry;
-    return [
-      {
-        ...placement,
-        key: `pullRequest:${entry.url}`,
-        source: "pullRequest" as const,
-        environmentId,
-        title: entry.title,
-        place: `${repository} #${number}`,
-        dependabot: isDependabot(entry.author?.login),
-        target: {
-          kind: "pullRequest" as const,
-          projectId,
-          host,
-          repository,
-          number,
-          open: entry.state === "open",
-        },
-      },
-    ];
-  });
 }
 
 /** One row for each item that belongs on the page, in the order of its group. */
@@ -397,7 +271,6 @@ export function cookingRows(input: CookingInput): ReadonlyArray<CookingRow> {
   const rows = [
     ...input.workflows.flatMap((workflows) => workflowRows(workflows, input.now)),
     ...input.threads.flatMap((thread) => threadRow(thread, input.now)),
-    ...pullRequestRows(input.pullRequests, input.now),
   ];
   return rows.sort((left, right) => {
     if (left.group !== right.group) {
@@ -422,62 +295,10 @@ export interface CookingSourceReport {
   readonly message?: string | undefined;
 }
 
-/** Whether every repository with more pull requests has already shown one from before the last day. */
-function reachesPastRecent(
-  { entries, nextCursors }: CookingPullRequestRead["result"],
-  now: number,
-): boolean {
-  const past = new Set(
-    entries
-      .filter((entry) => !isRecent(entry.updatedAt, now))
-      .map((entry) => `${entry.host} ${entry.repository}`.toLowerCase()),
-  );
-  const cut = Object.keys(nextCursors);
-  // Without a cursor the answer does not say which repository was cut.
-  return cut.length > 0 && cut.every((repository) => past.has(repository.toLowerCase()));
-}
-
-/** What the answers about pull requests leave out, for each computer. */
-export function pullRequestGaps(
-  reads: ReadonlyArray<CookingPullRequestRead>,
-  now: number,
-): ReadonlyArray<CookingSourceReport> {
-  const source = "pullRequest";
-  const gaps = new Map<string, CookingSourceReport>();
-  for (const { environmentId, state, result } of reads) {
-    for (const { projectId, projectTitle, message } of result.errors) {
-      gaps.set(JSON.stringify(["error", environmentId, projectId]), {
-        source,
-        environmentId,
-        state: "error",
-        message: `${projectTitle}: ${message}`,
-      });
-    }
-    for (const { configured, host, detail } of result.providers) {
-      if (configured) continue;
-      gaps.set(JSON.stringify(["off", environmentId, host]), {
-        source,
-        environmentId,
-        state: "off",
-        message: detail === null ? host : `${host}: ${detail}`,
-      });
-    }
-    if (result.truncated && !(state === "all" && reachesPastRecent(result, now))) {
-      gaps.set(JSON.stringify(["partial", environmentId]), {
-        source,
-        environmentId,
-        state: "partial",
-      });
-    }
-  }
-  return [...gaps.values()];
-}
-
 export interface CookingFilter {
   readonly text: string;
   /** Null for all sources. */
   readonly source: CookingSource | null;
-  readonly dependabot: boolean;
 }
 
 export interface CookingView {
@@ -492,7 +313,6 @@ export interface CookingView {
   }>;
   /** The sources that have something to say. Those that are ready do not. */
   readonly notices: ReadonlyArray<CookingSourceReport>;
-  readonly dependabotCount: number;
 }
 
 export function cookingView(
@@ -502,7 +322,6 @@ export function cookingView(
 ): CookingView {
   const words = filter.text.toLowerCase().split(/\s+/).filter(Boolean);
   const shown = rows.filter((row) => {
-    if (row.dependabot && !filter.dependabot) return false;
     if (filter.source !== null && row.source !== filter.source) return false;
     const text = `${row.title} ${row.place}`.toLowerCase();
     return words.every((word) => text.includes(word));
@@ -522,6 +341,5 @@ export function cookingView(
       return { group, rows: inGroup, empty };
     }),
     notices: reports.filter((report) => report.state !== "ready"),
-    dependabotCount: rows.filter((row) => row.dependabot).length,
   };
 }

@@ -14,15 +14,17 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 FRONTEND = REPO / "frontend"
-LOGIC = FRONTEND / "overlay" / "apps" / "web" / "src" / "components" / "cooking" / "cooking.logic.ts"
+SOURCES = FRONTEND / "overlay" / "apps" / "web" / "src"
+LOGIC = SOURCES / "components" / "cooking" / "cooking.logic.ts"
+ROUTE = SOURCES / "routes" / "_chat.cooking.tsx"
 HARNESS = Path(__file__).resolve().parent / "cooking_harness.mjs"
 MIN_NODE = (22, 18)
 
 NOW = datetime(2026, 5, 20, 12, 0, tzinfo=timezone.utc)
 NOW_MS = int(NOW.timestamp() * 1000)
 HOME = "env-home"
-ALL = {"text": "", "source": None, "dependabot": False}
-READY = [{"source": source, "environmentId": HOME, "state": "ready"} for source in ("workflow", "thread", "pullRequest")]
+ALL = {"text": "", "source": None}
+READY = [{"source": source, "environmentId": HOME, "state": "ready"} for source in ("workflow", "thread")]
 
 
 def require_node(node_bin="node"):
@@ -102,41 +104,9 @@ def thread(thread_id, status, *, run_status="completed", ended=None, requested=N
     }
 
 
-def pull(number, state="open", checks=None, updated=10, author="octo-cook", **more):
-    fields = {
-        "projectId": "project-saffron",
-        "host": "github.com",
-        "repository": "example/saffron",
-        "number": number,
-        "title": f"Change {number}",
-        "url": f"https://github.com/example/saffron/pull/{number}",
-        "author": {"login": author},
-        "state": state,
-        "updatedAt": ago(updated),
-    }
-    if checks is not None:
-        fields["checksState"] = checks
-    return {**fields, **more}
-
-
-def read(entries, environment=HOME, state="open", seconds_ago=0, cut=None, errors=(), providers=()):
-    result = {
-        "entries": entries,
-        "truncated": cut is not None,
-        "nextCursors": {repository: "more" for repository in cut or ()},
-        "errors": list(errors),
-        "providers": list(providers),
-    }
-    observed = NOW_MS - seconds_ago * 1000
-    return {"environmentId": environment, "state": state, "observedAt": observed, "result": result}
-
-
-def rows(runs=(), questions=(), threads=(), pulls=(), reads=None):
+def rows(runs=(), questions=(), threads=()):
     workflows = [{"environmentId": HOME, "runs": list(runs), "questions": list(questions)}]
-    return call(
-        "cookingRows",
-        {"now": NOW_MS, "workflows": workflows, "threads": list(threads), "pullRequests": reads or [read(list(pulls))]},
-    )
+    return call("cookingRows", {"now": NOW_MS, "workflows": workflows, "threads": list(threads)})
 
 
 def placed(found):
@@ -243,7 +213,6 @@ class WorkflowRunTests(CookingTests):
                     "environmentId": "env-home",
                     "title": "Which one?",
                     "place": "",
-                    "dependabot": False,
                     "target": {"kind": "workflow", "runId": "unlisted"},
                 }
             ],
@@ -325,111 +294,103 @@ class ThreadTests(CookingTests):
         self.assertEqual(rows(threads=[thread(state, state, ended=1) for state in states]), [])
 
 
-class PullRequestTests(CookingTests):
-    def test_pull_requests_by_checks_and_age(self):
-        old = 24 * 60 + 1
-        found = rows(
-            pulls=[
-                pull(1, checks="failing", updated=old),
-                pull(2, checks="failing", updated=2),
-                pull(3, checks="pending", updated=old),
-                pull(4, checks="passing", updated=4),
-                pull(5, updated=5),
-                pull(6, state="merged", checks="failing", updated=6),
-                pull(7, state="closed", checks="pending", updated=24 * 60),
-                pull(8, checks="passing", updated=old),
-                pull(9, state="merged", updated=old),
-            ]
-        )
-        self.assertEqual(
-            placed(found),
-            [
-                ("needsYou", "1", "checksFailing"),
-                ("needsYou", "2", "checksFailing"),
-                ("running", "3", "checksPending"),
-                ("recent", "4", "checksPassing"),
-                ("recent", "5", "open"),
-                ("recent", "6", "merged"),
-                ("recent", "7", "closed"),
-            ],
-        )
+# The route file holds no JSX, so Node can run it with T3's router and the page replaced.
+ROUTE_SCRIPT = """
+import { readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
 
-    def test_a_pull_request_in_both_reads_shows_once_as_it_was_last_updated(self):
-        found = rows(pulls=[pull(1, checks="failing", updated=20), pull(1, state="merged", updated=1)])
-        self.assertEqual(placed(found), [("recent", "1", "merged")])
+const [route, logic, raw] = process.argv.slice(1);
+const stubs = {
+  "@tanstack/react-router": "export const createFileRoute = () => (options) => options;",
+  "../components/cooking/CookingPage": "export const CookingPage = () => null;",
+};
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier in stubs) return { url: "stub:" + specifier, shortCircuit: true };
+    if (specifier === "../components/cooking/cooking.logic") {
+      return { url: pathToFileURL(logic).href, shortCircuit: true };
+    }
+    return next(specifier, context);
+  },
+  load(url, context, next) {
+    if (url.startsWith("stub:")) return { format: "module", source: stubs[url.slice(5)], shortCircuit: true };
+    if (url.endsWith(".tsx")) {
+      return { format: "module-typescript", source: readFileSync(new URL(url)), shortCircuit: true };
+    }
+    return next(url, context);
+  },
+});
+const { Route } = await import(pathToFileURL(route).href);
+process.stdout.write(JSON.stringify(Route.validateSearch(JSON.parse(raw))));
+"""
 
-    def test_of_two_equal_dates_the_later_read_is_shown(self):
-        # Checks that end do not change the date of a pull request.
-        before, after = [pull(1, checks="pending")], [pull(1, checks="failing")]
-        older, newer = read(before, seconds_ago=60), read(after, state="all", seconds_ago=5)
-        for reads in ([older, newer], [newer, older]):
-            self.assertEqual(placed(rows(reads=reads)), [("needsYou", "1", "checksFailing")])
 
-    def test_a_late_answer_does_not_replace_what_the_server_saw_later(self):
-        late = read([pull(1, checks="pending", observedAt=1000)], seconds_ago=1)
-        early = read([pull(1, checks="failing", observedAt=2000)], state="all", seconds_ago=30)
-        for reads in ([late, early], [early, late]):
-            self.assertEqual(placed(rows(reads=reads)), [("needsYou", "1", "checksFailing")])
+def evaluate(script, *arguments):
+    proc = subprocess.run(
+        ["node", "--no-warnings", "--input-type=module", "-e", script, *arguments],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"node failed: {proc.stderr}")
+    return json.loads(proc.stdout)
 
-    def test_the_clocks_of_two_computers_are_not_compared(self):
-        # The first computer's clock is ahead, so its older answer has the later stamp.
-        ahead = read([pull(1, checks="pending", observedAt=9000)], seconds_ago=30)
-        newer = read([pull(1, checks="failing", observedAt=1000)], environment="env-other", seconds_ago=1)
-        for reads in ([ahead, newer], [newer, ahead]):
-            self.assertEqual(placed(rows(reads=reads)), [("needsYou", "1", "checksFailing")])
 
-    def gaps(self, *reads):
-        return call("pullRequestGaps", list(reads), NOW_MS)
-
-    def test_a_cut_list_is_complete_when_it_reaches_past_the_last_day(self):
-        old, new = pull(1, updated=24 * 60 + 1), pull(2, updated=1)
-        partial = [{"source": "pullRequest", "environmentId": HOME, "state": "partial"}]
-        saffron, lemon = "github.com example/saffron", "github.com example/lemon"
-        cases = [
-            ("all", [saffron], [new], partial),
-            ("all", [saffron], [new, old], []),
-            ("all", None, [new], []),
-            ("all", [saffron], [], partial),
-            ("all", [], [new, old], partial),
-            # The old one of saffron says nothing about lemon.
-            ("all", [lemon], [new, old], partial),
-            ("all", [saffron, lemon], [new, old], partial),
-            ("open", [saffron], [new, old], partial),
+class NoPullRequestTests(CookingTests):
+    def test_pull_requests_make_no_row_whatever_their_checks_or_age(self):
+        entries = [
+            {
+                "projectId": "project-saffron",
+                "host": "github.com",
+                "repository": "example/saffron",
+                "number": number,
+                "title": f"Change {number}",
+                "url": f"https://github.com/example/saffron/pull/{number}",
+                "author": {"login": "octo-cook"},
+                "state": state,
+                "checksState": checks,
+                "updatedAt": ago(minutes),
+            }
+            for number, (state, checks, minutes) in enumerate(
+                [
+                    ("open", "failing", 24 * 60 + 1),
+                    ("open", "pending", 5),
+                    ("open", "passing", 5),
+                    ("merged", "passing", 5),
+                    ("closed", "failing", 5),
+                ],
+                1,
+            )
         ]
-        for state, cut, entries, expected in cases:
-            with self.subTest(state=state, cut=cut, entries=len(entries)):
-                self.assertEqual(self.gaps(read(entries, state=state, cut=cut)), expected)
+        result = {"entries": entries, "truncated": False, "nextCursors": {}, "errors": [], "providers": []}
+        given = {"environmentId": HOME, "state": "open", "observedAt": NOW_MS, "result": result}
+        found = call("cookingRows", {"now": NOW_MS, "workflows": [], "threads": [], "pullRequests": [given]})
+        self.assertEqual(found, [])
 
-    def test_a_complete_computer_does_not_hide_the_cut_list_of_another(self):
-        repository = ["github.com example/saffron"]
-        whole = read([pull(1, updated=24 * 60 + 1)], state="all", cut=repository)
-        cut = read([pull(2, updated=1)], environment="env-away", state="all", cut=repository)
+    def test_the_sources_are_workflows_and_threads(self):
+        script = "const cooking = await import(process.argv[1]); console.log(JSON.stringify(cooking.COOKING_SOURCES));"
+        self.assertEqual(evaluate(script, LOGIC.as_uri()), ["workflow", "thread"])
+
+    def test_the_decision_module_exports_nothing_else_about_pull_requests(self):
+        script = "const cooking = await import(process.argv[1]); console.log(JSON.stringify(Object.keys(cooking)));"
         self.assertEqual(
-            self.gaps(whole, cut), [{"source": "pullRequest", "environmentId": "env-away", "state": "partial"}]
+            sorted(evaluate(script, LOGIC.as_uri())),
+            ["COOKING_GROUPS", "COOKING_SOURCES", "cookingRows", "cookingView"],
         )
 
-    def test_a_host_that_one_computer_can_read_is_still_off_for_another(self):
-        on = {"host": "github.com", "configured": True, "detail": None}
-        off = {"host": "github.com", "configured": False, "detail": "Sign in first."}
-        off_away = [read([], environment="env-away", state=state, providers=[off]) for state in ("open", "all")]
-        self.assertEqual(
-            self.gaps(read([], providers=[on]), *off_away),
-            [
-                {
-                    "source": "pullRequest",
-                    "environmentId": "env-away",
-                    "state": "off",
-                    "message": "github.com: Sign in first.",
-                }
-            ],
-        )
+    def test_the_view_counts_no_dependabot_rows(self):
+        self.assertEqual(sorted(view([])), ["groups", "notices"])
 
-    def test_a_project_that_could_not_be_read_is_reported_once(self):
-        error = {"projectId": "project-lemon", "projectTitle": "lemon", "message": "No answer."}
-        self.assertEqual(
-            self.gaps(read([], errors=[error]), read([], state="all", errors=[error])),
-            [{"source": "pullRequest", "environmentId": HOME, "state": "error", "message": "lemon: No answer."}],
-        )
+    def test_an_old_url_opens_the_page_with_all_sources(self):
+        def search(raw):
+            return evaluate(ROUTE_SCRIPT, str(ROUTE), str(LOGIC), json.dumps(raw))
+
+        self.assertEqual(search({"source": "pullRequest", "dependabot": True}), {})
+        # The parameters that stay are still read.
+        self.assertEqual(search({"q": "saffron", "source": "thread"}), {"q": "saffron", "source": "thread"})
 
 
 class PageTests(CookingTests):
@@ -446,12 +407,6 @@ class PageTests(CookingTests):
                 thread("t-work", "working", runtime={"status": "running", "activityStartedAt": ago(3)}),
                 thread("t-done", "ready", ended=100),
             ],
-            pulls=[
-                pull(1, checks="failing", updated=45),
-                pull(2, checks="pending", updated=5),
-                pull(3, state="merged", updated=150),
-                pull(4, checks="failing", updated=70, author="app/dependabot", title="Bump example-lib"),
-            ],
         )
 
     def test_groups_order_and_one_group_per_item(self):
@@ -459,28 +414,19 @@ class PageTests(CookingTests):
         self.assertEqual(
             shown(view(found)),
             {
-                "needsYou": ["Title t-input", "Change 1", "Title r-ask"],
-                "running": ["Title t-work", "Change 2", "Title r-run"],
-                "recent": ["Title t-done", "Change 3", "Title r-done"],
+                "needsYou": ["Title t-input", "Title r-ask"],
+                "running": ["Title t-work", "Title r-run"],
+                "recent": ["Title t-done", "Title r-done"],
             },
         )
         self.assertEqual([group["group"] for group in view(found)["groups"]], ["needsYou", "running", "recent"])
-        self.assertEqual(len({row["key"] for row in found}), 10)
-        self.assertEqual(len(found), 10)
+        self.assertEqual(len({row["key"] for row in found}), 6)
+        self.assertEqual(len(found), 6)
 
     def test_each_row_names_its_place_and_its_target(self):
         found = {row["title"]: (row["source"], row["place"], row["target"]) for row in self.mixed()}
         self.assertEqual(found["Title r-ask"], ("workflow", "bake", {"kind": "workflow", "runId": "r-ask"}))
         self.assertEqual(found["Title t-input"], ("thread", "saffron", {"kind": "thread", "threadId": "t-input"}))
-        target = {
-            "kind": "pullRequest",
-            "projectId": "project-saffron",
-            "host": "github.com",
-            "repository": "example/saffron",
-            "number": 3,
-            "open": False,
-        }
-        self.assertEqual(found["Change 3"], ("pullRequest", "example/saffron #3", target))
 
     def test_a_run_names_what_it_is_about(self):
         found = rows(runs=[run("r", "running", about="example/saffron #7")])
@@ -489,9 +435,9 @@ class PageTests(CookingTests):
     def test_text_filter_matches_every_word_in_title_or_place(self):
         found = self.mixed()
         cases = {
-            "CHANGE saffron": {"needsYou": ["Change 1"], "running": ["Change 2"], "recent": ["Change 3"]},
+            "TITLE saffron": {"needsYou": ["Title t-input"], "running": ["Title t-work"], "recent": ["Title t-done"]},
             "bake r-run": {"needsYou": [], "running": ["Title r-run"], "recent": []},
-            "change bake": {"needsYou": [], "running": [], "recent": []},
+            "input bake": {"needsYou": [], "running": [], "recent": []},
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
@@ -502,20 +448,10 @@ class PageTests(CookingTests):
         cases = {
             "workflow": {"needsYou": ["Title r-ask"], "running": ["Title r-run"], "recent": ["Title r-done"]},
             "thread": {"needsYou": ["Title t-input"], "running": ["Title t-work"], "recent": ["Title t-done"]},
-            "pullRequest": {"needsYou": ["Change 1"], "running": ["Change 2"], "recent": ["Change 3"]},
         }
         for source, expected in cases.items():
             with self.subTest(source=source):
                 self.assertEqual(shown(view(found, source=source)), expected)
-
-    def test_dependabot_is_hidden_until_asked_for(self):
-        authors = ("app/dependabot", "dependabot[bot]", "Dependabot", "dependabot-fan")
-        found = rows(pulls=[pull(n, updated=n, author=author) for n, author in enumerate(authors, 1)])
-        hidden = view(found)
-        self.assertEqual(shown(hidden)["recent"], ["Change 4"])
-        self.assertEqual(hidden["dependabotCount"], 3)
-        asked = view(found, dependabot=True)
-        self.assertEqual(shown(asked)["recent"], ["Change 1", "Change 2", "Change 3", "Change 4"])
 
     def test_nothing_is_said_only_when_every_source_is_ready(self):
         nothing = {"needsYou": "nothing", "running": "nothing", "recent": "nothing"}
@@ -524,8 +460,8 @@ class PageTests(CookingTests):
         self.assertEqual(empty(view([], reports=[])), unknown)
         for state in ("loading", "off", "partial", "error"):
             with self.subTest(state=state):
-                report = {"source": "pullRequest", "environmentId": HOME, "state": state, "message": "No answer."}
-                result = view([], reports=[*READY[:2], report])
+                report = {"source": "workflow", "environmentId": HOME, "state": state, "message": "No answer."}
+                result = view([], reports=[report, READY[1]])
                 self.assertEqual(empty(result), unknown)
                 self.assertEqual(result["notices"], [report])
 
@@ -537,8 +473,10 @@ class PageTests(CookingTests):
         self.assertEqual(result["notices"], [failed])
 
     def test_a_group_that_the_filters_emptied_says_so(self):
-        found = rows(pulls=[pull(1, checks="failing", author="dependabot[bot]")])
-        self.assertEqual(empty(view(found)), {"needsYou": "filtered", "running": "nothing", "recent": "nothing"})
+        found = rows(threads=[thread("t", "input", requested=5)])
+        self.assertEqual(
+            empty(view(found, source="workflow")), {"needsYou": "filtered", "running": "nothing", "recent": "nothing"}
+        )
 
 
 FAKE_TOOL = r"""#!{python}
@@ -738,6 +676,21 @@ class FilesTests(unittest.TestCase):
     def test_the_decision_module_needs_nothing_from_t3_at_run_time(self):
         imports = re.findall(r"^import (?!type ).*$", LOGIC.read_text(encoding="utf-8"), re.MULTILINE)
         self.assertEqual(imports, [])
+
+    def test_the_page_depends_on_t3_for_pull_requests_only_for_its_text_field(self):
+        # Without these modules the page cannot ask for pull request lists, or refresh them.
+        found = {
+            module
+            for source in SOURCES.rglob("*.ts*")
+            for module in re.findall(r'\bfrom "([^"]+)"', source.read_text(encoding="utf-8"))
+            if re.search(r"pull-?requests?|useLiveRefresh", module, re.IGNORECASE)
+        }
+        self.assertEqual(found, {"../pullRequest/PullRequestListFilters"})
+
+    def test_the_command_palette_does_not_offer_cooking_for_checks(self):
+        patch = (FRONTEND / "t3code.patch").read_text(encoding="utf-8")
+        terms = re.search(r'^\+ +searchTerms: (\["cooking".*\]),$', patch, re.MULTILINE)
+        self.assertNotIn("checks", json.loads(terms[1]))
 
     def test_the_pinned_version_is_one_release_tag(self):
         self.assertRegex((FRONTEND / "T3CODE_VERSION").read_text(encoding="utf-8"), r"\Av\d+\.\d+\.\d+\S*\n\Z")
