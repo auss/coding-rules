@@ -119,8 +119,14 @@ def pull(number, state="open", checks=None, updated=10, author="octo-cook", **mo
     return {**fields, **more}
 
 
-def read(entries, environment=HOME, state="open", seconds_ago=0, truncated=False, errors=(), providers=()):
-    result = {"entries": entries, "truncated": truncated, "errors": list(errors), "providers": list(providers)}
+def read(entries, environment=HOME, state="open", seconds_ago=0, cut=None, errors=(), providers=()):
+    result = {
+        "entries": entries,
+        "truncated": cut is not None,
+        "nextCursors": {repository: "more" for repository in cut or ()},
+        "errors": list(errors),
+        "providers": list(providers),
+    }
     observed = NOW_MS - seconds_ago * 1000
     return {"environmentId": environment, "state": state, "observedAt": observed, "result": result}
 
@@ -359,26 +365,38 @@ class PullRequestTests(CookingTests):
         for reads in ([older, newer], [newer, older]):
             self.assertEqual(placed(rows(reads=reads)), [("needsYou", "1", "checksFailing")])
 
+    def test_a_late_answer_does_not_replace_what_the_server_saw_later(self):
+        late = read([pull(1, checks="pending", observedAt=1000)], seconds_ago=1)
+        early = read([pull(1, checks="failing", observedAt=2000)], state="all", seconds_ago=30)
+        for reads in ([late, early], [early, late]):
+            self.assertEqual(placed(rows(reads=reads)), [("needsYou", "1", "checksFailing")])
+
     def gaps(self, *reads):
         return call("pullRequestGaps", list(reads), NOW_MS)
 
     def test_a_cut_list_is_complete_when_it_reaches_past_the_last_day(self):
         old, new = pull(1, updated=24 * 60 + 1), pull(2, updated=1)
         partial = [{"source": "pullRequest", "environmentId": HOME, "state": "partial"}]
+        saffron, lemon = "github.com example/saffron", "github.com example/lemon"
         cases = [
-            ("all", True, [new], partial),
-            ("all", True, [new, old], []),
-            ("all", False, [new], []),
-            ("all", True, [], partial),
-            ("open", True, [new, old], partial),
+            ("all", [saffron], [new], partial),
+            ("all", [saffron], [new, old], []),
+            ("all", None, [new], []),
+            ("all", [saffron], [], partial),
+            ("all", [], [new, old], partial),
+            # The old one of saffron says nothing about lemon.
+            ("all", [lemon], [new, old], partial),
+            ("all", [saffron, lemon], [new, old], partial),
+            ("open", [saffron], [new, old], partial),
         ]
-        for state, truncated, entries, expected in cases:
-            with self.subTest(state=state, truncated=truncated, entries=len(entries)):
-                self.assertEqual(self.gaps(read(entries, state=state, truncated=truncated)), expected)
+        for state, cut, entries, expected in cases:
+            with self.subTest(state=state, cut=cut, entries=len(entries)):
+                self.assertEqual(self.gaps(read(entries, state=state, cut=cut)), expected)
 
     def test_a_complete_computer_does_not_hide_the_cut_list_of_another(self):
-        whole = read([pull(1, updated=24 * 60 + 1)], state="all", truncated=True)
-        cut = read([pull(2, updated=1)], environment="env-away", state="all", truncated=True)
+        repository = ["github.com example/saffron"]
+        whole = read([pull(1, updated=24 * 60 + 1)], state="all", cut=repository)
+        cut = read([pull(2, updated=1)], environment="env-away", state="all", cut=repository)
         self.assertEqual(
             self.gaps(whole, cut), [{"source": "pullRequest", "environmentId": "env-away", "state": "partial"}]
         )

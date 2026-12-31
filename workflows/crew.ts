@@ -10,7 +10,7 @@
 import { execFile } from "node:child_process";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute } from "node:path";
+import { basename, dirname, isAbsolute } from "node:path";
 
 const { workflow, step, agent, sleep, start, stop, title, within, pullRequests } = T3;
 
@@ -401,7 +401,7 @@ workflow(
     const taskFile = `${files}/task.md`;
     const about = clip(oneLine(request), 80);
     const ask = (question) => askOwner({ tag, thread, ...question });
-    yield* title(`Crew: ${about}`);
+    yield* title(`Crew: ${basename(project)}: ${about}`);
 
     // Without a watcher the change goes on, and the launch plan says so.
     const watch = yield* step.try("start-watch", { returns: Schema.Struct({ runId: Schema.String }), retry: RETRY },

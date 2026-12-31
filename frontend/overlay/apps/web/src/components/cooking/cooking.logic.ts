@@ -124,6 +124,7 @@ export type CookingPullRequest = Pick<
   | "state"
   | "checksState"
   | "updatedAt"
+  | "observedAt"
 >;
 
 /** One answer of one computer. Merged answers no longer tell whose they are, or how old. */
@@ -132,7 +133,7 @@ export interface CookingPullRequestRead {
   readonly state: "open" | "all";
   /** When the answer came, in milliseconds. */
   readonly observedAt: number;
-  readonly result: Pick<PullRequestListResult, "truncated"> & {
+  readonly result: Pick<PullRequestListResult, "truncated" | "nextCursors"> & {
     readonly entries: ReadonlyArray<CookingPullRequest>;
     readonly errors: ReadonlyArray<
       Pick<PullRequestListResult["errors"][number], "projectId" | "projectTitle" | "message">
@@ -337,19 +338,29 @@ function placePullRequest(entry: CookingPullRequest, now: number): Placement | n
 const isDependabot = (login: string | undefined) =>
   login !== undefined && /^(app\/)?dependabot(\[bot\])?$/i.test(login);
 
+interface ReadPullRequest {
+  readonly read: CookingPullRequestRead;
+  readonly entry: CookingPullRequest;
+}
+
+function isNewer(next: ReadPullRequest, held: ReadPullRequest): boolean {
+  const age = Date.parse(next.entry.updatedAt) - Date.parse(held.entry.updatedAt);
+  if (age !== 0) return age > 0;
+  // A check that ends does not change `updatedAt`. The server's own stamp is right even when an
+  // answer came late. Older servers have none.
+  const [nextAt, heldAt] = [next.entry.observedAt, held.entry.observedAt];
+  return nextAt !== undefined && heldAt !== undefined
+    ? nextAt > heldAt
+    : next.read.observedAt > held.read.observedAt;
+}
+
 function pullRequestRows(reads: ReadonlyArray<CookingPullRequestRead>, now: number): CookingRow[] {
-  // The open and the latest pull requests are two reads, so one can be in both. A check that ends
-  // does not change `updatedAt`, so between equal ones the later read is right.
-  const newest = new Map<
-    string,
-    { readonly read: CookingPullRequestRead; readonly entry: CookingPullRequest }
-  >();
+  // The open and the latest pull requests are two reads, so one can be in both.
+  const newest = new Map<string, ReadPullRequest>();
   for (const read of reads) {
     for (const entry of read.result.entries) {
       const held = newest.get(entry.url);
-      const age =
-        held === undefined ? 1 : Date.parse(entry.updatedAt) - Date.parse(held.entry.updatedAt);
-      if (held === undefined || age > 0 || (age === 0 && read.observedAt > held.read.observedAt)) {
+      if (held === undefined || isNewer({ read, entry }, held)) {
         newest.set(entry.url, { read, entry });
       }
     }
@@ -410,6 +421,21 @@ export interface CookingSourceReport {
   readonly message?: string | undefined;
 }
 
+/** Whether every repository with more pull requests has already shown one from before the last day. */
+function reachesPastRecent(
+  { entries, nextCursors }: CookingPullRequestRead["result"],
+  now: number,
+): boolean {
+  const past = new Set(
+    entries
+      .filter((entry) => !isRecent(entry.updatedAt, now))
+      .map((entry) => `${entry.host} ${entry.repository}`.toLowerCase()),
+  );
+  const cut = Object.keys(nextCursors);
+  // Without a cursor the answer does not say which repository was cut.
+  return cut.length > 0 && cut.every((repository) => past.has(repository.toLowerCase()));
+}
+
 /** What the answers about pull requests leave out, for each computer. */
 export function pullRequestGaps(
   reads: ReadonlyArray<CookingPullRequestRead>,
@@ -435,10 +461,7 @@ export function pullRequestGaps(
         message: detail === null ? host : `${host}: ${detail}`,
       });
     }
-    // A cut list of the latest ones is enough when it reaches past the last 24 hours.
-    const enough =
-      state === "all" && result.entries.some((entry) => !isRecent(entry.updatedAt, now));
-    if (result.truncated && !enough) {
+    if (result.truncated && !(state === "all" && reachesPastRecent(result, now))) {
       gaps.set(JSON.stringify(["partial", environmentId]), {
         source,
         environmentId,

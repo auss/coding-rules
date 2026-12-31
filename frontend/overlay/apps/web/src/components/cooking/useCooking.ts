@@ -31,6 +31,7 @@ import { useEnvironments } from "../../state/environments";
 import {
   type EnvironmentQueryTarget,
   type MergedPullRequestListView,
+  observeFailedPullRequestList,
   pullRequestEnvironment,
   usePullRequestHostList,
 } from "../../state/pullRequests";
@@ -68,16 +69,28 @@ const pullRequestReadsAtom = Atom.family((targetsKey: string) =>
     (JSON.parse(targetsKey) as EnvironmentQueryTarget<PullRequestListInput>[]).flatMap(
       (target): CookingPullRequestRead[] => {
         const answer = get(pullRequestHostAnswer(pullRequestEnvironment.list(target)));
-        // After a failure T3 still shows the answer before it.
+        // After a failure T3 still shows the answer before it. The failure can say why.
         const success = AsyncResult.isFailure(answer)
           ? Option.getOrNull(answer.previousSuccess)
           : AsyncResult.isSuccess(answer)
             ? answer
             : null;
-        if (success === null) return [];
-        const state = target.input.state === "open" ? "open" : "all";
-        const { environmentId } = target;
-        return [{ environmentId, state, observedAt: success.timestamp, result: success.value }];
+        const failed = AsyncResult.isFailure(answer)
+          ? observeFailedPullRequestList(answer)
+          : undefined;
+        const result = success?.value ?? failed?.value;
+        if (result === undefined) return [];
+        return [
+          {
+            environmentId: target.environmentId,
+            state: target.input.state === "open" ? "open" : "all",
+            observedAt: success?.timestamp ?? failed?.observedAt ?? 0,
+            result:
+              failed === undefined
+                ? result
+                : { ...result, providers: failed.value.providers, errors: failed.value.errors },
+          },
+        ];
       },
     ),
   ),
