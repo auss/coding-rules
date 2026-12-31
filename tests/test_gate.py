@@ -40,6 +40,15 @@ class Gate(unittest.TestCase):
                 process.kill()
         return process
 
+    def test_the_machines_git_hooks_and_python_cache_stay_out_of_the_tests(self):
+        config = self.root / "gitconfig"
+        config.write_text("[core]\n\thooksPath = /machine/hooks\n")
+        self.add("test_env.py", body="""def test_it(self):
+        got = subprocess.run(["git", "config", "--global", "core.hooksPath"], capture_output=True, text=True)
+        self.assertEqual((got.stdout, sys.dont_write_bytecode), ("", True))""")
+        gate = self.gate(GIT_CONFIG_GLOBAL=str(config), PYTHONDONTWRITEBYTECODE="")
+        self.assertEqual(gate.returncode, 0, gate.out)
+
     def pids(self, count):
         """The process ids that the fake tests wrote to *.pid files, once there are `count` of them."""
         deadline = time.monotonic() + 15

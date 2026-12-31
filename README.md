@@ -86,7 +86,7 @@ Steps for the agent:
 
 ## crew
 
-`crew` is a durable [T3 Code](https://github.com/pingdotgg/t3code) workflow for one change to a GitHub repository: Spec, launch plan, tests, implementation, check, cross-family review, PR, and merge. It uses the scripts of `multi-llm-default`, works in its own git worktree, and asks every question in the thread that started it, not on T3's Workflows page.
+`crew` is a durable [T3 Code](https://github.com/pingdotgg/t3code) workflow for one change to a GitHub or GitLab repository: Spec, launch plan, tests, implementation, check, cross-family review, PR, and merge. It uses the scripts of `multi-llm-default`, works in its own git worktree, and asks every question in the thread that started it, not on T3's Workflows page.
 
 To install it:
 
@@ -103,13 +103,15 @@ Copy it again after a pull that changes it, but only when `t3 workflow list` sho
 
 **Questions.** While a question is open, a message that you type in the thread counts as its answer. A merge question has the options Merge, Send back and Hold. Any other text sends the change back with that text as the reason. Hold, or no answer, leaves the PR open. `crew` also asks when the review still has open findings after two rounds of fixes (Fix again, Open the PR anyway, Stop) and when the checks of the PR fail or do not finish (Fix the checks, Look again, Leave the PR open). Text that you type there goes to the implementer as instructions.
 
-**Current base.** Before each check and review, `crew` merges the current default branch into its own branch when that has moved. The implementer resolves conflicts. It never force-pushes. When the default branch moves while a merge question is open, the check does not run again: GitHub's own rule "Require branches to be up to date" covers that.
+**Current base.** Before each check and review, `crew` merges the current default branch into its own branch when that has moved. The implementer resolves conflicts. It never force-pushes. When the default branch moves while a merge question is open, the check does not run again: GitHub's own rule "Require branches to be up to date" covers that. A GitLab project that merges by fast-forward refuses such a merge; `crew` then brings the default branch in, checks and reviews again, and asks again.
 
 **How you learn that a run ended.** Each run starts a small second workflow, `crew-watch`. It posts a notice in the same thread when the run has ended (merged or not, why, and the PR) and when the run is paused and needs you. It says nothing about ordinary progress, or about a pause that T3 ends by itself. It looks every few minutes and waits while a question is open in the thread, so a notice can come later than the event. If the watcher cannot start, the change goes on and the launch plan says so. If it gives up, it says that in the thread.
 
 **What a merge question stands for.** The check and the review have seen the commit it names. When somebody else pushes to the PR, `crew` takes that commit over, checks and reviews it, and then asks. When the branch was rewritten, it stops and leaves the PR open. A launch plan without a review counts only while nothing but documentation (`.md`, `.txt`) changes.
 
-**Merging.** `crew` merges only when T3 has recorded your own answer `Merge`, from the web or mobile app, to the question that names the PR and its commit, while that commit is still the head and every check of the PR, optional ones too, passes or is skipped. A PR without any checks is never merged. This is a convention that guards against mistakes, not a security boundary: the agents run as your user with your `gh` login, so one that ignores its instructions could merge a PR itself. For a real boundary, use branch protection on GitHub.
+**Merging.** `crew` merges only when T3 has recorded your own answer `Merge`, from the web or mobile app, to the question that names the PR and its commit, while that commit is still the head and every check of the PR, optional ones too, passes or is skipped. A PR without any checks is never merged. This is a convention that guards against mistakes, not a security boundary: the agents run as your user with your `gh` or `glab` login, so one that ignores its instructions could merge a PR itself. For a real boundary, use branch protection on GitHub, or protected branches and required approvals on GitLab.
+
+**GitLab.** `crew` looks at the URL of the remote `origin`: a host with "github" in its name is used through `gh`, any other host through `glab`, also a self-hosted one. Sign in once with `glab auth login --hostname <host>`. "PR" then means a merge request (MR) in the project of `origin`; a fork gets it in the fork. The checks are the pipeline of the MR and its jobs. A job that failed but may fail (`allow_failure`) does not block, and the merge question names it. Optional manual jobs do not block; a manual job that the pipeline waits for does. A project with merged results pipelines is not supported: its pipelines run on another commit than the one the merge question names. `crew` never approves an MR. When GitLab still needs an approval or an answered discussion, the merge question says so, and the MR stays open.
 
 ## Cooking page
 
