@@ -151,7 +151,7 @@ Save your drafts, because the window reloads. Choose **View > Use Custom Fronten
 - Workflow runs are shown only where workflows are on, in **Settings > Labs**.
 - A run that another run started is shown only when it needs you. A paused run that T3 resumes by itself is in **Running**.
 - A run shows the repository or project it is about only when its workflow names one. `crew` has the name of the project's folder in its title.
-- T3 gives the page the 500 newest runs. An older run that still works is not shown. When older runs wait for you, the page says so.
+- T3 gives the page the 500 newest runs, without counting skipped ones, and older runs that wait for you. An older run that still works is not shown. When T3 leaves out runs that wait for you, the page says so.
 - The page's own text is in English in every language.
 
 ## Live quota

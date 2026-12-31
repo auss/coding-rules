@@ -346,10 +346,11 @@ interface ReadPullRequest {
 function isNewer(next: ReadPullRequest, held: ReadPullRequest): boolean {
   const age = Date.parse(next.entry.updatedAt) - Date.parse(held.entry.updatedAt);
   if (age !== 0) return age > 0;
-  // A check that ends does not change `updatedAt`. The server's own stamp is right even when an
-  // answer came late. Older servers have none.
+  // A check that ends does not change `updatedAt`. One server's own stamps are right even when
+  // an answer came late. Clocks of two servers can differ, and older servers have no stamps.
   const [nextAt, heldAt] = [next.entry.observedAt, held.entry.observedAt];
-  return nextAt !== undefined && heldAt !== undefined
+  const sameClock = next.read.environmentId === held.read.environmentId;
+  return sameClock && nextAt !== undefined && heldAt !== undefined
     ? nextAt > heldAt
     : next.read.observedAt > held.read.observedAt;
 }

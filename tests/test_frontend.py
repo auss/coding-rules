@@ -371,6 +371,13 @@ class PullRequestTests(CookingTests):
         for reads in ([late, early], [early, late]):
             self.assertEqual(placed(rows(reads=reads)), [("needsYou", "1", "checksFailing")])
 
+    def test_the_clocks_of_two_computers_are_not_compared(self):
+        # The first computer's clock is ahead, so its older answer has the later stamp.
+        ahead = read([pull(1, checks="pending", observedAt=9000)], seconds_ago=30)
+        newer = read([pull(1, checks="failing", observedAt=1000)], environment="env-other", seconds_ago=1)
+        for reads in ([ahead, newer], [newer, ahead]):
+            self.assertEqual(placed(rows(reads=reads)), [("needsYou", "1", "checksFailing")])
+
     def gaps(self, *reads):
         return call("pullRequestGaps", list(reads), NOW_MS)
 
