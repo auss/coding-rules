@@ -774,7 +774,7 @@ class NodeVersionCheckTest(unittest.TestCase):
             self.assertEqual(require_node(str(fake)), (22, 18, 0))
 
 
-class CrewWorkflowTest(unittest.TestCase):
+class CrewWorkflowTestBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         require_node()
@@ -799,6 +799,7 @@ class CrewWorkflowTest(unittest.TestCase):
         self.review_log = self.root / "review_change.jsonl"
         self.review_brief = self.root / "review_brief.md"
         self.check_log = self.root / "check_runs.log"
+        self.extra_env = {}
 
         self._init_git_repo()
         self._install_fakes()
@@ -936,6 +937,7 @@ class CrewWorkflowTest(unittest.TestCase):
         workflow_name="crew",
         payload=None,
         fail_start=None,
+        extra_env=None,
     ):
         if not WORKFLOW_FILE.is_file():
             self.fail(f"workflows/crew.ts is missing: {WORKFLOW_FILE}")
@@ -984,6 +986,9 @@ class CrewWorkflowTest(unittest.TestCase):
         env["REVIEW_CHANGE_LOG"] = str(self.review_log)
         env["REVIEW_BRIEF_FILE"] = str(self.review_brief)
         env.update(self.q.env())
+        env.update(self.extra_env)
+        if extra_env:
+            env.update(extra_env)
         if cutoff_file and cutoff_once:
             env["GH_CUTOFF_FILE"] = str(cutoff_file)
             env["GH_CUTOFF_ONCE"] = str(cutoff_once)
@@ -1058,6 +1063,8 @@ class CrewWorkflowTest(unittest.TestCase):
         )
         return [sys.executable, str(script)]
 
+
+class CrewWorkflowTest(CrewWorkflowTestBase):
     # 1. Answering Merge merges once, with the head commit the question showed.
     def test_01_merge_merges_once_with_shown_head_commit(self):
         result = self.run_crew(

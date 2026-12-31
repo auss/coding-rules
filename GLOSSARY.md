@@ -17,7 +17,7 @@ The first stage of the blueprint: the orchestrator settles what to build and wri
 _Avoid_: planning (that is the next stage), discovery
 
 **crew**:
-The durable T3 workflow that takes one repository change through the blueprint, from the owner's words to a merged PR, without an orchestrator session. It asks its questions as cards in the main thread, the thread that started it, and merges only on the owner's own answer. Its companion `crew-watch` posts a notice there when the run ends or needs a person.
+The durable T3 workflow that takes one repository change through the blueprint, from the owner's words to a merged PR (on GitLab, a merged merge request), without an orchestrator session. It asks its questions as cards in the main thread, the thread that started it, and merges only on the owner's own answer. Its companion `crew-watch` posts a notice there when the run ends or needs a person.
 _Avoid_: team, fleet, launch plan (that is the list of workers the owner approves)
 
 **Benchmark**:
