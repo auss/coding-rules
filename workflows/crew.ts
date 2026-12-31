@@ -297,7 +297,8 @@ const verdictOf = (checks) => {
 const Repository = Schema.Struct({
   base: Schema.String,
   method: Schema.String, // how gh merges, "" on GitLab
-  repo: Schema.optional(Schema.String), // where the push and the PR go, for the launch plan
+  repo: Schema.optional(Schema.String), // where the PR is opened, for the launch plan
+  pushTo: Schema.optional(Schema.String), // where the branch is pushed, when that is another repository
   gitlab: Schema.optional(Schema.Struct({
     host: Schema.String,
     path: Schema.String,
@@ -319,12 +320,23 @@ const parseOrigin = (origin) => {
 const readRepository = async (project) => {
   const origin = (await exec(project, "git", ["config", "--get", "remote.origin.url"], MINUTE)).out.trim();
   const remote = parseOrigin(origin);
+  // `git push origin` goes to the push URLs when there are any.
+  const pushUrls = (await exec(project, "git", ["config", "--get-all", "remote.origin.pushurl"], MINUTE)).out.split("\n").map((l) => l.trim()).filter(Boolean);
+  // A URL can hold a login, which does not belong on a card.
+  const named = (url) => parseOrigin(url)?.path ?? url.replace(/\/\/[^/@]*@/, "//");
   if (remote === undefined || remote.host.includes("github")) {
-    const seen = JSON.parse(await need(project, "gh", ["repo", "view", "--json", "defaultBranchRef,squashMergeAllowed,mergeCommitAllowed"], MINUTE));
+    const seen = JSON.parse(await need(project, "gh", ["repo", "view", "--json", "nameWithOwner,defaultBranchRef,squashMergeAllowed,mergeCommitAllowed"], MINUTE));
     const method = seen.squashMergeAllowed !== false ? "--squash" : seen.mergeCommitAllowed ? "--merge" : "--rebase";
-    // A URL can hold a login, which does not belong on a card.
-    return { base: seen.defaultBranchRef.name, method, repo: remote?.path ?? origin.replace(/\/\/[^/@]*@/, "//") };
+    // gh can open the PR in another repository than origin: the one a fork comes from, or its own default.
+    const repo = seen.nameWithOwner ?? named(origin);
+    const pushTo = [...new Set((pushUrls.length > 0 ? pushUrls : [origin]).map(named))].join(" and ");
+    return { base: seen.defaultBranchRef.name, method, repo, ...(pushTo.toLowerCase() === repo.toLowerCase() ? {} : { pushTo }) };
   }
+  const other = pushUrls.find((url) => {
+    const target = parseOrigin(url);
+    return target?.host !== remote.host || target.path.toLowerCase() !== remote.path.toLowerCase();
+  });
+  if (other !== undefined) throw new Error(`the remote origin pushes to another repository (${named(other)}) than it fetches from (${remote.path}), so an MR there would lack the branch`);
   const seen = JSON.parse(await glabApi(project, remote.host, projectOf(remote.path)));
   return {
     base: seen.default_branch,
@@ -433,14 +445,17 @@ const gitlab = ({ host, path, squash, removeSourceBranch }) => {
         await new Promise((resolve) => setTimeout(resolve, MERGE_LOOK_MS));
       }
     },
-    /** The head pipeline and its jobs. The pipeline counts too: a failed child pipeline shows only there. */
-    readChecks: async (cwd, url) => {
+    /**
+     * The pipeline of `head` (default: the MR's newest commit) and its jobs. The pipeline counts too: a failed child
+     * pipeline shows only there.
+     */
+    readChecks: async (cwd, url, head) => {
       const mr = await readMr(cwd, url);
       const pipeline = mr.head_pipeline ?? undefined;
       if (pipeline === undefined) return [];
       const entry = (bucket) => ({ name: "pipeline", bucket, link: pipeline.web_url ?? "" });
       // Right after a push GitLab still shows the pipeline of the commit before.
-      if (pipeline.sha !== mr.sha) return [entry("pending")];
+      if (pipeline.sha !== (head ?? mr.sha)) return [entry("pending")];
       if (pipeline.status === "skipped") return [];
       const own = PIPELINE_BUCKETS[pipeline.status] ?? "pending";
       // One JSON object per line: plain pages would be several arrays after each other.
@@ -452,7 +467,9 @@ const gitlab = ({ host, path, squash, removeSourceBranch }) => {
       ];
     },
     openPr: async ({ cwd, branch, base, title, body }) => {
-      const [existing] = JSON.parse(await glabApi(cwd, host, `${project}/merge_requests?source_branch=${encodeURIComponent(branch)}&state=all`));
+      const found = JSON.parse(await glabApi(cwd, host, `${project}/merge_requests?source_branch=${encodeURIComponent(branch)}&state=all&per_page=100`));
+      // The list also has MRs from forks with a branch of this name, and MRs into other branches.
+      const existing = found.find((mr) => mr.source_project_id === mr.target_project_id && mr.target_branch === base);
       if (existing !== undefined) return existing.web_url;
       // GitLab runs a line such as "/approve" or "/merge" in a description as a command. Escaped, it shows the same text.
       const description = body.replace(/^([ \t]*)\/(?=[a-z_]+(?:\s|$))/gim, "$1\\/");
@@ -477,7 +494,7 @@ const forgeOf = (repo) => (repo.gitlab === undefined ? github(repo.method) : git
 /** Merge exactly `head`, or say why not. Safe to run again after a cut-off. */
 const mergePr = async ({ forge, cwd, url, head }) => {
   const { pr } = forge;
-  const passing = async () => verdictOf(await forge.readChecks(cwd, url)) === "passing";
+  const passing = async () => verdictOf(await forge.readChecks(cwd, url, head)) === "passing";
   const before = await forge.viewSettled(cwd, url);
   if (before.head !== head) return { state: before.state === "OPEN" ? "changed" : "refused", detail: `the ${pr} is ${before.state} at ${before.head}` };
   if (before.state === "MERGED") return { state: "merged", detail: "" };
@@ -609,6 +626,7 @@ workflow(
     );
     const forge = forgeOf(repo);
     const { pr } = forge; // "PR" or "MR"
+    const leaveOpen = `Leave the ${pr} open`;
     const REPORT_RULE = reportRule(pr);
 
     // specify: its thread creates the run's worktree, and every later step binds to it.
@@ -699,7 +717,7 @@ workflow(
     const approval = yield* ask({
       name: "launch-plan",
       heading: `Launch plan: ${about}`,
-      body: `${unwatched}${planText(plan)}\n\nApprove also allows crew to push the branch and open the ${pr} in ${repo.repo ?? "the repository of the remote origin"}.\n\nThe task:\n${task}`,
+      body: `${unwatched}${planText(plan)}\n\nApprove also allows crew to push the branch ${repo.pushTo === undefined ? "" : `to ${repo.pushTo} `}and open the ${pr} in ${repo.repo ?? "the repository of the remote origin"}.\n\nThe task:\n${task}`,
       question: `Start ${plan.workers.length} worker(s) for this change?`,
       options: ["Approve", "Reject"],
       typed: "it rejects the plan, with that text as the reason.",
@@ -953,10 +971,10 @@ workflow(
             heading: `The review still has open findings: ${about}`,
             body: `After ${MAX_FIXES} rounds of fixes, ${reviewedBy} still reports:\n\n${findingList(openFindings())}\n\nThe work is in ${worktree}.${url === "" ? "" : `\n${pr}: ${url}`}`,
             question: "The review still has open findings. What now?",
-            options: ["Fix again", "Open the PR anyway", "Stop"],
+            options: ["Fix again", `Open the ${pr} anyway`, "Stop"],
             typed: "it goes to the implementer as instructions.",
           });
-          if (choice === "Open the PR anyway") return;
+          if (choice === `Open the ${pr} anyway`) return;
           if (choice === "Stop" || choice === "") return yield* stop(`The review still has open findings (${choice === "" ? "no answer" : "the owner chose Stop"}). The work is in ${worktree}.\n${findingList(openFindings())}`);
           fixes = 0;
           if (choice !== "Fix again") {
@@ -1121,10 +1139,10 @@ workflow(
           heading: `The checks of ${label} ${state}`,
           body: `${pr}: ${url}\nCommit: ${head}${settled.conflicts ? `\nThe ${pr} has conflicts with ${repo.base}, which can keep checks from starting. "Fix the checks" also merges ${repo.base} in.` : ""}\n\n${open}`,
           question: `The checks of ${label} ${state} at commit ${head.slice(0, 7)}. What now?`,
-          options: ["Fix the checks", "Look again", "Leave the PR open"],
+          options: ["Fix the checks", "Look again", leaveOpen],
           typed: "it goes to the implementer as instructions.",
         });
-        if (choice === "" || choice === "Leave the PR open") return yield* stop(`The checks of ${url} ${state} (${choice === "" ? "no answer" : `the owner left the ${pr} open`}). Nothing was merged.\n${open}`);
+        if (choice === "" || choice === leaveOpen) return yield* stop(`The checks of ${url} ${state} (${choice === "" ? "no answer" : `the owner left the ${pr} open`}). Nothing was merged.\n${open}`);
         if (choice === "Look again") continue;
         const own = choice === "Fix the checks" ? "" : choice;
         yield* rework(
@@ -1176,10 +1194,10 @@ workflow(
           heading: `What must change in ${label}?`,
           body: `The owner sent back ${url}. The implementer needs the reason.`,
           question: `What must change in ${label}? Type it as your own answer.`,
-          options: ["Ask me about the merge again", "Leave the PR open"],
+          options: ["Ask me about the merge again", leaveOpen],
           typed: "it goes to the implementer as written.",
         });
-        if (reason === "" || reason === "Leave the PR open") return left(reason === "" ? "sent back without a reason" : `Leave the ${pr} open`);
+        if (reason === "" || reason === leaveOpen) return left(reason || "sent back without a reason");
         if (reason === "Ask me about the merge again") continue;
       }
       yield* rework(

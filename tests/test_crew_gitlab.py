@@ -336,6 +336,10 @@ def main():
             return 1
         wanted_branch = qs.get("source_branch", [None])[0]
         wanted_state = qs.get("state", ["opened"])[0]
+        if state.get("same_branch_mrs"):
+            for mr in state["mrs"]:
+                if mr["title"] == "Not ours":
+                    mr["source_branch"] = wanted_branch
         out = []
         for mr in state["mrs"]:
             refresh_mr(mr)
@@ -349,6 +353,8 @@ def main():
                 "state": mr["state"],
                 "source_branch": mr["source_branch"],
                 "target_branch": mr["target_branch"],
+                "source_project_id": mr.get("source_project_id", 7),
+                "target_project_id": 7,
                 "sha": mr["sha"],
             })
         save_state(state)
@@ -411,7 +417,14 @@ def main():
             return http_error(404, "Not Found", {"message": "404 Not found"})
         refresh_mr(mr)
         status = current_merge_status(state, mr, consume_sequence=True)
-        pipe = current_head_pipeline(state, mr, parsed["host"])
+        # `moved_view`: in these looks, counted from now, the MR and its pipeline are at another commit.
+        shown = mr
+        moved = state.get("moved_view")
+        if moved:
+            moved["looks"] = moved.get("looks", 0) + 1
+            if moved["looks"] in moved["views"]:
+                shown = {**mr, "sha": moved["sha"]}
+        pipe = current_head_pipeline(state, shown, parsed["host"])
         save_state(state)
         log_entry["returned_merge_status"] = status
         log_entry["returned_pipeline"] = pipe
@@ -419,7 +432,7 @@ def main():
         print(json.dumps({
             "iid": mr["iid"],
             "state": mr["state"],
-            "sha": mr["sha"],
+            "sha": shown["sha"],
             "web_url": mr["web_url"],
             "draft": mr["draft"],
             "has_conflicts": mr["has_conflicts"],
@@ -857,6 +870,25 @@ class CrewGitLabTest(crew.CrewWorkflowTestBase):
         self.assertEqual(len(self.glab_mrs()), 1)
         self.assertEqual(self.glab_mrs()[0]["state"], "merged")
 
+    # 5b. An MR from a fork, or into another branch, with a branch of the same name is not this run's MR.
+    def test_05b_mrs_of_a_fork_or_into_another_branch_are_not_reused(self):
+        other = {"state": "opened", "source_branch": "crew/x", "target_branch": "devel", "title": "Not ours", "sha": "0" * 40,
+                 "draft": False, "has_conflicts": False, "detailed_merge_status": "mergeable"}
+        mrs = [{**other, "iid": 90, "web_url": "https://gitlab.example/acme/web/shop/-/merge_requests/90", "source_project_id": 8},
+               {**other, "iid": 91, "web_url": "https://gitlab.example/acme/web/shop/-/merge_requests/91", "target_branch": "release"}]
+        self._configure_glab(extra={"mrs": mrs, "same_branch_mrs": True})
+        result = self._run_change(answers=["Merge"])
+        self.assertEqual(result["outcome"], "completed", result)
+        self.assertEqual({mr["iid"]: mr["state"] for mr in self.glab_mrs()}, {90: "opened", 91: "opened", 1: "merged"})
+
+    # 5c. The launch plan would name another repository than the one the push goes to.
+    def test_05c_push_url_of_another_project_stops_the_run_before_any_work(self):
+        self._git(["config", "remote.origin.pushurl", "git@gitlab.example:other/shop.git"])
+        result = self.run_crew(agents=[self._default_specify()], thread_answers=[self.q.answer("Reject")], pr_waits=[])
+        self.assertNotEqual(result["outcome"], "completed", result)
+        self.assertIn("other/shop", json.dumps(result))
+        self.assertEqual(self.q.sent_cards(), [])
+
     # 6a. A failed job with allow_failure does not block, and the merge card names it.
     def test_06a_failed_job_with_allow_failure_does_not_block_and_is_named_on_merge_card(self):
         self._configure_glab(
@@ -891,7 +923,7 @@ class CrewGitLabTest(crew.CrewWorkflowTestBase):
                 },
             },
         )
-        result = self._run_change(answers=["Leave the PR open"])
+        result = self._run_change(answers=["Leave the MR open"])
         self.assertEqual(result["outcome"], "stopped", result)
         self.assertEqual(self.gh_calls(), [])
         self.assertEqual(self.q.merge_cards(), [])
@@ -934,7 +966,7 @@ class CrewGitLabTest(crew.CrewWorkflowTestBase):
                 },
             },
         )
-        result = self._run_change(answers=["Leave the PR open"])
+        result = self._run_change(answers=["Leave the MR open"])
         self.assertEqual(result["outcome"], "stopped", result)
         self.assertEqual(self.gh_calls(), [])
         self.assertEqual(self.q.merge_cards(), [])
@@ -981,6 +1013,17 @@ class CrewGitLabTest(crew.CrewWorkflowTestBase):
         self.assertEqual(self.gh_calls(), [])
         self.assertEqual(self.glab_mrs()[0]["state"], "merged")
 
+    # 8c. The head moves to B and back to A around the look at the merge itself: B's green pipeline is not A's.
+    def test_08c_pipeline_of_another_commit_at_the_merge_does_not_count(self):
+        swap = self._mutate_glab_state_cmd({"moved_view": {"sha": "b" * 40, "views": [2]}})
+        result = self._run_change(answers=[
+            self.q.answer("Merge", before_answer={"cmd": swap, "cwd": str(self.root)}),
+            self.q.answer("Hold"),
+        ])
+        self.assertEqual(result["outcome"], "completed", result)
+        self.assertEqual(self._glab_merge_calls(), [])
+        self.assertEqual(len(self.q.merge_cards()), 2)
+
     # 9a. No pipeline: not merged, reason says that there are no checks.
     def test_09a_no_pipeline_is_not_merged_with_no_checks_reason(self):
         self._configure_glab(extra={"head_pipeline": None})
@@ -1018,7 +1061,7 @@ class CrewGitLabTest(crew.CrewWorkflowTestBase):
                 },
             },
         )
-        result = self._run_change(answers=["Leave the PR open"])
+        result = self._run_change(answers=["Leave the MR open"])
         self.assertEqual(result["outcome"], "stopped", result)
         self.assertEqual(self.gh_calls(), [])
         self.assertEqual(self.q.merge_cards(), [])
