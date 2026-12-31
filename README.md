@@ -29,6 +29,7 @@ For work that exceeds one change, the owner can use `/wayfinder`, `/to-spec`, or
 | [skills/multi-llm-default](skills/multi-llm-default/SKILL.md) | The generated skill, its handwritten `references/brief.md`, and its handwritten scripts: `review-change` (the review of a change), `plan-workers` (the launch plan), `launch-worker` (runs a worker's CLI non-interactively) |
 | [skills/report-coding-rules-friction](skills/report-coding-rules-friction/SKILL.md) | Owner-invoked skill that files friction reports into this repo's issues, for triage |
 | [skills/home-thread](skills/home-thread/SKILL.md) | Owner-invoked skill for one pinned T3 thread that starts work in any repo, this machine only |
+| [workflows/crew.ts](workflows/crew.ts) | Durable T3 workflow that takes one change from the owner's words to a merged PR, and the watcher that reports how it ended ([crew](#crew)) |
 | [scoring/](scoring/RUN.md) | The weekly re-scoring of the role table from T3 history |
 | [GLOSSARY.md](GLOSSARY.md), [docs/adr/](docs/adr) | Vocabulary and the decisions behind the design |
 
@@ -81,6 +82,33 @@ Steps for the agent:
 4. **Jev key.** If `~/.config/coding-rules/env` does not exist, create it with the command in [Install](#install); on an existing file that command would erase the key. Get the key through the harness's secret prompt and write it to that file as `TYPESAFE_API_KEY=<key>` without printing it. Without a secret prompt, ask the owner to run `${EDITOR:-nano} ~/.config/coding-rules/env` and add that line. Never ask for the key in chat or print the file. Done when the owner says the key is set or chooses to go without it.
 5. **Test.** In `~/coding-rules`, run `~/.agents/skills/multi-llm-default/scripts/plan-workers scout`. Done when it exits 0 and prints a launch plan. It starts no worker.
 6. **Report.** Tell the owner what was linked and skipped, and to restart open agent sessions so that they load the instructions. If a CLI is still to be installed or signed in to for the first time, `link-instructions` must run again after that.
+
+## crew
+
+`crew` is a durable [T3 Code](https://github.com/pingdotgg/t3code) workflow for one change to a GitHub repository: Spec, launch plan, tests, implementation, check, cross-family review, PR, and merge. It uses the scripts of `multi-llm-default`, works in its own git worktree, and asks every question in the thread that started it, not on T3's Workflows page.
+
+To install it:
+
+1. Turn on workflows in T3: Settings → Labs → Workflows.
+2. Copy the file. T3 loads it by itself:
+
+   ```sh
+   mkdir -p ~/.t3/workflows && cp ~/coding-rules/workflows/crew.ts ~/.t3/workflows/
+   ```
+
+3. Pin a thread in T3's "No project" space and run `/home-thread` in it once. From then on, write your requests there. The questions of `crew` appear there too.
+
+Copy it again after a pull that changes it, but only when `t3 workflow list` shows no unfinished run of `crew` or `crew-watch`: a run replays the file from the top, so a changed file can break it. That is also why it is a copy and not a link.
+
+**Questions.** While a question is open, a message that you type in the thread counts as its answer. A merge question has the options Merge, Send back and Hold. Any other text sends the change back with that text as the reason. Hold, or no answer, leaves the PR open. `crew` also asks when the review still has open findings after two rounds of fixes (Fix again, Open the PR anyway, Stop) and when the checks of the PR fail or do not finish (Fix the checks, Look again, Leave the PR open). Text that you type there goes to the implementer as instructions.
+
+**Current base.** Before each check and review, `crew` merges the current default branch into its own branch when that has moved. The implementer resolves conflicts. It never force-pushes. When the default branch moves while a merge question is open, the check does not run again: GitHub's own rule "Require branches to be up to date" covers that.
+
+**How you learn that a run ended.** Each run starts a small second workflow, `crew-watch`. It posts a notice in the same thread when the run has ended (merged or not, why, and the PR) and when the run is paused and needs you. It says nothing about ordinary progress, or about a pause that T3 ends by itself. It looks every few minutes and waits while a question is open in the thread, so a notice can come later than the event. If the watcher cannot start, the change goes on and the launch plan says so. If it gives up, it says that in the thread.
+
+**What a merge question stands for.** The check and the review have seen the commit it names. When somebody else pushes to the PR, `crew` takes that commit over, checks and reviews it, and then asks. When the branch was rewritten, it stops and leaves the PR open. A launch plan without a review counts only while nothing but documentation (`.md`, `.txt`) changes.
+
+**Merging.** `crew` merges only when T3 has recorded your own answer `Merge`, from the web or mobile app, to the question that names the PR and its commit, while that commit is still the head and every check of the PR, optional ones too, passes or is skipped. A PR without any checks is never merged. This is a convention that guards against mistakes, not a security boundary: the agents run as your user with your `gh` login, so one that ignores its instructions could merge a PR itself. For a real boundary, use branch protection on GitHub.
 
 ## Live quota
 
