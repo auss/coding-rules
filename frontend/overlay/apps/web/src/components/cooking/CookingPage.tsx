@@ -12,7 +12,6 @@ import { registerCommands } from "../../shortcuts/dispatcher";
 import { textDirection } from "../../textDirection";
 import { TYPE_TO_FOCUS_FLOATING_LAYER_SELECTOR } from "../chat/composerFocusRedirect";
 import { PullRequestSearchInput } from "../pullRequest/PullRequestListFilters";
-import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { RelativeTime } from "../RelativeTime";
 import { Button } from "../ui/button";
 import { Separator } from "../ui/separator";
@@ -36,25 +35,21 @@ import { useCooking } from "./useCooking";
 export interface CookingSearch {
   readonly q?: string | undefined;
   readonly source?: CookingSource | undefined;
-  readonly dependabot?: true | undefined;
 }
 
 const SOURCE_ICON: Record<CookingSource, LucideIcon> = {
   workflow: WorkflowIcon,
   thread: MessageSquareIcon,
-  pullRequest: PullRequestGlyph.pullRequest,
 };
 
 const SOURCE_NAME = {
   workflow: msg({ context: "what a row is" })`Workflow`,
   thread: msg({ context: "what a row is" })`Thread`,
-  pullRequest: msg({ context: "what a row is" })`Pull request`,
 } as const satisfies Record<CookingSource, unknown>;
 
 const SOURCE_FILTER = {
   workflow: msg({ context: "filter by source" })`Workflows`,
   thread: msg({ context: "filter by source" })`Threads`,
-  pullRequest: msg({ context: "filter by source" })`Pull requests`,
 } as const satisfies Record<CookingSource, unknown>;
 
 const GROUP_NAME = {
@@ -91,12 +86,6 @@ const STATUS = {
   stopped: { word: msg("Stopped"), tone: QUIET },
   skipped: { word: msg({ context: "workflow run status" })`Skipped`, tone: QUIET },
   cancelled: { word: msg({ context: "workflow run status" })`Cancelled`, tone: QUIET },
-  checksFailing: { word: msg("Checks failing"), tone: FAILED },
-  checksPending: { word: msg("Checks running"), tone: WORKS },
-  checksPassing: { word: msg("Checks passed"), tone: QUIET },
-  open: { word: msg({ context: "pull request state" })`Open`, tone: QUIET },
-  merged: { word: msg({ context: "pull request state" })`Merged`, tone: QUIET },
-  closed: { word: msg({ context: "pull request state" })`Closed`, tone: QUIET },
 } as const satisfies Record<CookingStatus, { word: unknown; tone: string }>;
 
 /** Lets "/" move the focus to the filter for as long as the filter is on the page. */
@@ -126,10 +115,9 @@ export function CookingPage() {
   const navigate = useNavigate({ from: "/cooking" });
   const { rows, reports, environmentLabels, retry } = useCooking();
   const source = search.source ?? null;
-  const { groups, notices, dependabotCount } = cookingView(rows, reports, {
+  const { groups, notices } = cookingView(rows, reports, {
     text: search.q ?? "",
     source,
-    dependabot: search.dependabot === true,
   });
   const update = (patch: CookingSearch) =>
     void navigate({ search: (previous) => ({ ...previous, ...patch }), replace: true });
@@ -178,17 +166,6 @@ export function CookingPage() {
                 </ToggleGroupItem>
               ))}
             </ToggleGroup>
-            {dependabotCount === 0 && !search.dependabot ? null : (
-              <ToggleGroup
-                aria-label={gt`Hidden pull requests`}
-                value={search.dependabot ? ["dependabot"] : []}
-                onValueChange={([next]) => update({ dependabot: next ? true : undefined })}
-              >
-                <ToggleGroupItem value="dependabot">
-                  {gt`Show Dependabot (${{ count: dependabotCount }})`}
-                </ToggleGroupItem>
-              </ToggleGroup>
-            )}
           </div>
           <SourceNotices notices={notices} environmentLabels={environmentLabels} onRetry={retry} />
           {groups.map((group) => (
@@ -281,24 +258,6 @@ function CookingRowLink({
           {content}
         </Link>
       );
-    case "pullRequest":
-      return (
-        <Link
-          to="/pull-requests"
-          search={{
-            involvement: "all",
-            state: target.open ? "open" : "all",
-            repository: target.repository,
-            number: target.number,
-            selectedProjectId: target.projectId,
-            selectedHost: target.host,
-            selectedEnvironmentId: environmentId,
-          }}
-          className={ROW_CLASS}
-        >
-          {content}
-        </Link>
-      );
   }
 }
 
@@ -358,8 +317,7 @@ function SourceNotices({
 }) {
   if (notices.length === 0) return null;
   const canRetry = notices.some(
-    (notice) =>
-      notice.state === "error" && (notice.source === "workflow" || notice.source === "pullRequest"),
+    (notice) => notice.state === "error" && notice.source === "workflow",
   );
   return (
     <div className="flex items-center gap-3 rounded-lg border px-3 py-2 text-xs">
@@ -431,16 +389,5 @@ function NoticeText({ notice }: { readonly notice: CookingSourceReport }): React
       }
     case "thread":
       return state === "loading" ? <T>Loading threads…</T> : <T>Could not load threads.</T>;
-    case "pullRequest":
-      switch (state) {
-        case "loading":
-          return <T>Loading pull requests…</T>;
-        case "off":
-          return <T>Pull requests are off, because T3 Code has no access to this host.</T>;
-        case "partial":
-          return <T>There are more pull requests than this list holds. See Pull requests.</T>;
-        default:
-          return <T>Could not load pull requests.</T>;
-      }
   }
 }

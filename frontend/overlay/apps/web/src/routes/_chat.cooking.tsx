@@ -10,7 +10,6 @@ export const Route = createFileRoute("/_chat/cooking")({
   validateSearch: (raw: Record<string, unknown>): CookingSearch => ({
     q: typeof raw.q === "string" && raw.q ? raw.q.slice(0, TEXT_MAX) : undefined,
     source: COOKING_SOURCES.find((source) => source === raw.source),
-    dependabot: raw.dependabot === true ? true : undefined,
   }),
   component: CookingPage,
 });

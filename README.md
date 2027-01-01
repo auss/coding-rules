@@ -30,7 +30,7 @@ For work that exceeds one change, the owner can use `/wayfinder`, `/to-spec`, or
 | [skills/report-coding-rules-friction](skills/report-coding-rules-friction/SKILL.md) | Owner-invoked skill that files friction reports into this repo's issues, for triage |
 | [skills/home-thread](skills/home-thread/SKILL.md) | Owner-invoked skill for one pinned T3 thread that starts work in any repo, this machine only |
 | [workflows/crew.ts](workflows/crew.ts) | Durable T3 workflow that takes one change from the owner's words to a merged PR, and the watcher that reports how it ended ([crew](#crew)) |
-| [frontend/](frontend/) | A T3 Code custom frontend with one more page, Cooking: workflow runs, threads, and pull requests in one list ([Cooking page](#cooking-page)) |
+| [frontend/](frontend/) | A T3 Code custom frontend with one more page, Cooking: workflow runs and threads in one list ([Cooking page](#cooking-page)) |
 | [scoring/](scoring/RUN.md) | The weekly re-scoring of the role table from T3 history |
 | [GLOSSARY.md](GLOSSARY.md), [docs/adr/](docs/adr) | Vocabulary and the decisions behind the design |
 
@@ -115,13 +115,13 @@ Copy it again after a pull that changes it, but only when `t3 workflow list` sho
 
 ## Cooking page
 
-[`frontend/`](frontend/) adds one page, Cooking, to T3 Code's own desktop app. The page lists T3 workflow runs, T3 threads, and pull requests with their checks, from every connected computer. It has three groups:
+[`frontend/`](frontend/) adds one page, Cooking, to T3 Code's own desktop app. The page lists T3 workflow runs and T3 threads from every connected computer. It has three groups:
 
-- **Needs you**: a run with an open question, or paused until you resume it; a thread that waits for you or failed; an open pull request with failing checks. The longest wait is first.
-- **Running**: runs and threads in progress, and open pull requests whose checks still run.
-- **Recent**: runs and threads that ended in the last 24 hours, and pull requests updated in the last 24 hours.
+- **Needs you**: a run with an open question, or paused until you resume it; a thread that waits for you or failed. The longest wait is first.
+- **Running**: runs and threads in progress.
+- **Recent**: runs and threads that ended in the last 24 hours.
 
-Open a row to go to that run, thread, or pull request inside T3. Press `/` to filter by text. Dependabot pull requests are hidden until you choose **Show Dependabot**. When a source fails, is off, or still loads, the page says so. Open the page from the pot icon at the bottom of the sidebar, or with **Open Cooking** in the command palette.
+Open a row to go to that run or thread inside T3. Press `/` to filter by text. When a source fails, is off, or still loads, the page says so. Open the page from the pot icon at the bottom of the sidebar, or with **Open Cooking** in the command palette.
 
 This is an unofficial build. It is not affiliated with T3 Tools. A custom frontend runs with the desktop app's permissions: it can read your conversations and run commands on connected computers. Build it from a checkout you trust.
 
@@ -148,8 +148,6 @@ Save your drafts, because the window reloads. Choose **View > Use Custom Fronten
 **Limits:**
 
 - It works in the desktop app only, not in the mobile app.
-- CI runs without a pull request (pushes to `main`, schedules) are not shown, because T3's server does not provide them.
-- Pull requests are shown only for repositories that are projects in T3.
 - Workflow runs are shown only where workflows are on, in **Settings > Labs**.
 - A run that another run started is shown only when it needs you. A paused run that T3 resumes by itself is in **Running**.
 - A run shows the repository or project it is about only when its workflow names one. `crew` has the name of the project's folder in its title.
