@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Merge one captain-run change: exactly the given commit, and only when its checks, review and approval are in order.
 
-Usage: merge-change --pr URL --commit FULL_SHA [--thread ID]
+Usage: merge-change --pr URL --commit FULL_SHA [--question FILE] [--thread ID]
 
-Run it in the checkout of the change. --thread is the T3 thread in which the user answered the merge question
-(default: $T3CODE_THREAD_ID). A URL that ends in /pull/N is a pull request on GitHub, read and merged through gh; one
+Run it in the checkout of the change. --question is a file with the exact text of the merge question, whose last line
+is "Merge URL at commit FULL_SHA?". --thread is the T3 thread in which the user answered it (default:
+$T3CODE_THREAD_ID). Only a project that opted out of the question needs neither. A URL that ends in /pull/N is a pull request on GitHub, read and merged through gh; one
 that ends in /-/merge_requests/N is a merge request on GitLab, through glab.
 
 It merges only when all of this holds, looked at in this order:
@@ -13,9 +14,9 @@ It merges only when all of this holds, looked at in this order:
   origin    the remote `origin` of this checkout is the PR's repository
   review    only documentation changed since the last review that review-change planned in this checkout and whose
             report was saved as reviewed.md; without any review, the whole PR changes only documentation
-  approval  the newest answer that T3 recorded from the user's own web or mobile app to the question
-            "Merge URL at commit FULL_SHA?" is "Merge", or AGENTS.md on origin's default branch has the line
-            "Captain-run changes merge without asking the user."
+  approval  the newest message that T3 recorded from the user's own web or mobile app and that holds the question's
+            last line is exactly the whole question, a newline and "Merge", or AGENTS.md on origin's default branch
+            has the line "Captain-run changes merge without asking the user."
 Documentation is README.md, GLOSSARY.md and CHANGELOG.md in any folder, and .md files under docs/adr/ and
 docs/research/. No option skips a rule. It is safe to run again after a cut-off.
 
@@ -42,7 +43,7 @@ import sys
 import time
 from collections import namedtuple
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 READ_TIMEOUT = 60
 MERGE_TIMEOUT = 15 * 60
@@ -189,6 +190,8 @@ BLOCKERS = {
     "conflict": "it has conflicts with its target branch",
     "need_rebase": "its branch needs a rebase on the current target branch",
 }
+# A job in one of these has not ended.
+OPEN_JOBS = ("created", "waiting_for_resource", "waiting_for_callback", "preparing", "pending", "running", "scheduled")
 PIPELINE_BUCKETS = {"success": "pass", "failed": "fail", "canceled": "cancel", "canceling": "cancel",
                     "manual": "manual"}
 
@@ -211,6 +214,8 @@ def job_bucket(status, optional, pipeline):
         return "skipping" if optional else "manual"
     if status in ("failed", "canceled", "canceling"):
         return "allowed" if optional else "fail" if status == "failed" else "cancel"
+    if status not in OPEN_JOBS:
+        return f"unknown status {status}"
     return "pending" if pipeline == "pending" else "skipping"
 
 
@@ -310,18 +315,24 @@ def check_checks(checks):
         raise refused(f"these checks do not pass: {', '.join(open_checks)}")
 
 
-def remote_path(url):
-    """The path of a remote's URL (https, ssh:// or git@host:path) in lower case, "" when it names no host."""
-    match = re.fullmatch(r"(?:[a-z+]+://[^/]+/|(?:[^@/:]+@)?[^@/:]+:(?!//))(.+)", url, re.IGNORECASE)
-    path = match.group(1).strip("/").lower() if match else ""
-    return path[:-len(".git")] if path.endswith(".git") else path
+def repository_of(url):
+    """(host, path) of a remote's URL (https, ssh:// or git@host:path) in lower case, without the port and ".git"."""
+    scp = re.fullmatch(r"(?:[^@/:]+@)?([^@/:]+):(?!//)(.+)", url)
+    try:
+        host, path = scp.groups() if scp else (urlsplit(url).hostname or "", urlsplit(url).path)
+    except ValueError:
+        return "", ""
+    host, path = host.lower(), path.strip("/").lower()
+    # GitHub's own address for ssh over the https port.
+    return "github.com" if host == "ssh.github.com" else host, path[:-len(".git")] if path.endswith(".git") else path
 
 
 def check_origin(forge):
-    # The URL as configured and not as url.<base>.insteadOf rewrites it. git fetches from the first one.
+    # The URL as configured: url.<base>.insteadOf is the user's own rule for how to reach that repository.
+    # git fetches from the first one.
     urls = run(["git", "config", "--get-all", "remote.origin.url"]).out.splitlines()
-    if not urls or remote_path(urls[0]) != forge.path.lower():
-        raise refused(f"the remote origin of this checkout is not the PR's repository {forge.path}")
+    if not urls or repository_of(urls[0]) != repository_of(f"https://{forge.host}/{forge.path}"):
+        raise refused(f"the remote origin of this checkout is not the PR's repository {forge.host}/{forge.path}")
 
 
 def fetch(ref):
@@ -379,30 +390,51 @@ def opted_out(default_tip):
                for line in run(["git", "cat-file", "blob", f"{default_tip}:AGENTS.md"]).out.splitlines())
 
 
-def check_approval(url, commit, thread):
+def lines_of(text):
+    return [line.rstrip() for line in text.strip().split("\n")]
+
+
+def read_question(path, last_line):
+    """The lines of the merge question."""
+    if not path:
+        raise failed("no merge question to look for: pass --question with the file that holds its exact text")
+    try:
+        question = lines_of(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise failed(f"--question {path} cannot be read: {e}") from None
+    if question[-1] != last_line:
+        raise failed(f"the last line of the question in {path} is not {last_line!r}")
+    return question
+
+
+def check_approval(url, commit, thread, question_file):
+    last_line = f"Merge {url} at commit {commit}?"
+    question = read_question(question_file, last_line)
     if not thread:
         raise failed("no thread to read the approval from: pass --thread or set T3CODE_THREAD_ID")
     source = "t3 thread show"
     shown = parse(need(["t3", "thread", "show", "--json", "--messages", "100", thread]), source)
     [messages] = fields(shown, source, messages=list)
-    question = f"Merge {url} at commit {commit}?"
     answers = []
     for entry in messages:
         # Only T3's record of the user's own answer counts. What an agent says or answers never does.
         if (isinstance(entry, dict) and entry.get("role") == "user" and entry.get("createdBy") == "user"
                 and entry.get("creationSource") in ("web", "mobile")):
             [text] = fields(entry, source, text=str)
-            if question in text:
+            if last_line in text:
                 answers.append(text)
     if not answers:
-        raise refused(f"no approval: T3 has no answer of the user to the question {question!r}")
-    if answers[-1].rstrip().split("\n")[-2:] != [question, "Merge"]:
-        raise refused(f"no approval: the user's newest answer to the question {question!r} is not exactly 'Merge'")
+        raise refused(f"no approval: T3 has no answer of the user to the question {last_line!r}")
+    # T3 shows an answer as the question, a newline and the answer, like any other message of the user. Comparing the
+    # whole question tells it from a chat message that quotes it.
+    if lines_of(answers[-1]) != [*question, "Merge"]:
+        raise refused(f"no approval: the user's newest message with {last_line!r} is not the whole question "
+                      "answered with 'Merge'")
 
 
 # The merge
 
-def merge_change(forge, url, commit, thread, pause):
+def merge_change(forge, url, commit, thread, question_file, pause):
     view = settled_view(forge, pause)
     if view.state == "MERGED" and view.head == commit:
         return f"{url} was already merged at commit {commit}"
@@ -413,7 +445,7 @@ def merge_change(forge, url, commit, thread, pause):
     default_tip = fetch(f"refs/heads/{repository.default_branch}")
     check_review(commit, default_tip)
     if not opted_out(default_tip):
-        check_approval(url, commit, thread)
+        check_approval(url, commit, thread, question_file)
     merge = forge.merge(commit, repository)
     check_merged(forge, commit, merge, pause)
     return f"merged {url} at commit {commit}"
@@ -441,6 +473,8 @@ def main():
                                  allow_abbrev=False)
     ap.add_argument("--pr", required=True, metavar="URL", help="URL of the pull request or merge request")
     ap.add_argument("--commit", required=True, metavar="FULL_SHA", help="the commit to merge, 40 hex characters")
+    ap.add_argument("--question", metavar="FILE",
+                    help="file with the exact text of the merge question; needed unless the project opted out")
     ap.add_argument("--thread", metavar="ID", default=os.environ.get("T3CODE_THREAD_ID"),
                     help="T3 thread with the user's answer (default: $T3CODE_THREAD_ID)")
     args = ap.parse_args()
@@ -451,7 +485,8 @@ def main():
     if not re.fullmatch(r"[0-9]+", look_ms):
         ap.error("MERGE_CHANGE_LOOK_MS must be a whole number of milliseconds")
     try:
-        print(merge_change(forge_of(args.pr), args.pr, commit, args.thread, int(look_ms) / 1000))
+        print(merge_change(forge_of(args.pr), args.pr, commit, args.thread, args.question,
+                           int(look_ms) / 1000))
     except Stop as stop:
         print(f"merge-change: {stop}", file=sys.stderr)
         return stop.code

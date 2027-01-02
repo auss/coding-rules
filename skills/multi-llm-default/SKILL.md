@@ -294,12 +294,13 @@ Merge a captain-run change only with `merge-change`: never with `gh`, `glab`, a 
 2. Ask the merge question, at the gate `captain_merge`. When AGENTS.md on the default branch has the line `Captain-run changes merge without asking the user.`, ask nothing and go on with step 3.
    - Use the blocking question tool, with this as the only question in the dialog.
    - The question stands alone, because the owner may see nothing else. It lists the review findings with how each was settled, and every commit made after the last review, or says that there are none.
+   - Write its text to a file outside the repository first, and ask exactly that text: `merge-change` compares the two.
    - Its last line is exactly `Merge <PR URL> at commit <full sha>?`, with the full 40-character SHA of the PR's head.
    - The options are `Merge` first, then `Hold`, with exactly these labels.
-3. Run this in the checkout of the change, with the same URL and SHA as in the question:
+3. Run this in the checkout of the change, with the same URL and SHA as in the question. Leave out `--question` only when the project opted out:
 
    ```sh
-   "$SKILL_DIR/scripts/merge-change" --pr <PR URL> --commit <full sha>
+   "$SKILL_DIR/scripts/merge-change" --pr <PR URL> --commit <full sha> --question <file>
    ```
 
    - Exit 0: it is merged.

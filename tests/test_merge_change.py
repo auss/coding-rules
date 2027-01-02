@@ -1001,6 +1001,7 @@ class MergeChangeTestBase(unittest.TestCase):
         pr=...,
         commit=...,
         thread=...,
+        question=...,
         extra_args=(),
         env_overrides=None,
         bin_dir=None,
@@ -1019,6 +1020,12 @@ class MergeChangeTestBase(unittest.TestCase):
             thread = self.THREAD_ID
         if thread is not None:
             argv += ["--thread", thread]
+        if question is ...:
+            question = self._question_line(pr, commit)
+        if question is not None:
+            question_file = self.root / "question.md"
+            question_file.write_text(question, encoding="utf-8")
+            argv += ["--question", str(question_file)]
         argv += list(extra_args)
 
         path_bin = bin_dir or self.bin_dir
@@ -1251,12 +1258,20 @@ class MergeChangeGitHubTest(MergeChangeTestBase):
         self._set_origin_url("https://github.com/other/project.git")
         self.assert_refused(self.run_merge(), "origin", "repository", "repo")
 
+    def test_origin_with_the_same_path_on_another_host_refused(self):
+        for url in ("https://gitlab.example/owner/project.git", "git@gitlab.example:owner/project.git",
+                    "https://github.com.example/owner/project.git", "/srv/git/owner/project.git"):
+            with self.subTest(origin=url):
+                self._set_origin_url(url)
+                self.assert_refused(self.run_merge(), "origin")
+
     def test_origin_url_forms_accepted(self):
         forms = [
             f"https://github.com/{self.GITHUB_OWNER}/{self.GITHUB_REPO}",
             f"https://github.com/{self.GITHUB_OWNER.upper()}/{self.GITHUB_REPO.upper()}.git",
             f"git@github.com:{self.GITHUB_OWNER}/{self.GITHUB_REPO}.git",
             f"ssh://git@github.com:22/{self.GITHUB_OWNER}/{self.GITHUB_REPO}.git",
+            f"ssh://git@ssh.github.com:443/{self.GITHUB_OWNER}/{self.GITHUB_REPO}.git",
         ]
         for url in forms:
             with self.subTest(origin=url):
@@ -1396,6 +1411,19 @@ class MergeChangeGitLabTest(MergeChangeTestBase):
         )
         self.assert_refused(self.run_merge(pr=self.mr_url), "check", "fail")
 
+    def test_gitlab_unknown_job_status_refused(self):
+        self._configure_glab(
+            pipelines={"100": [{"name": "unit", "status": "quarantined", "allow_failure": False, "web_url": ""}]}
+        )
+        self.assert_refused(self.run_merge(pr=self.mr_url), "quarantined")
+
+    def test_gitlab_job_that_an_ended_pipeline_never_started_passes(self):
+        self._configure_glab(
+            pipelines={"100": [{"name": "later", "status": "created", "allow_failure": False, "web_url": ""}]}
+        )
+        res = self.run_merge(pr=self.mr_url)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
     def test_gitlab_failed_job_with_allow_failure_passes(self):
         self._configure_glab(
             pipelines={
@@ -1522,9 +1550,29 @@ class MergeChangeApprovalTest(MergeChangeTestBase):
         self._configure_t3(
             messages=[self._approval_message(self.pr_url, self.commit_sha, prefix=prefix, answer="Merge  \n")]
         )
-        res = self.run_merge()
+        # An editor ends the file with a newline, which is not part of the question.
+        res = self.run_merge(question=f"{prefix}{self._question_line(self.pr_url, self.commit_sha)}\n")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(len(self.gh_merge_calls()), 1)
+
+    def test_approval_chat_that_quotes_the_question_and_answer_refused(self):
+        quoted = self._approval_message(self.pr_url, self.commit_sha, prefix="I did not choose this:\n")
+        for messages in ([quoted], [self._approval_message(self.pr_url, self.commit_sha), quoted]):
+            with self.subTest(messages=len(messages)):
+                self._configure_t3(messages=messages)
+                self.assert_refused(self.run_merge(), "approv")
+
+    def test_approval_of_another_question_text_refused(self):
+        line = self._question_line(self.pr_url, self.commit_sha)
+        self.assert_refused(self.run_merge(question=f"Open finding: data loss.\n{line}"), "approv")
+
+    def test_question_file_missing_or_without_the_fixed_last_line_exits_2(self):
+        line = self._question_line(self.pr_url, self.commit_sha)
+        for question in (None, "", "Merge it?", f"{line}\nOr not?", f"Or: {line}"):
+            with self.subTest(question=question):
+                self.assert_error_exit_2(self.run_merge(question=question), "question")
+        res = self.run_merge(question=None, extra_args=("--question", str(self.root / "absent.md")))
+        self.assert_error_exit_2(res, "question")
 
 
 class MergeChangeReviewTest(MergeChangeTestBase):
@@ -1658,7 +1706,7 @@ class MergeChangeOptOutTest(MergeChangeTestBase):
                 self.gh_log.unlink(missing_ok=True)
                 self._configure_gh()
                 self._push_to_bare_branch(self.DEFAULT_BRANCH, {"AGENTS.md": f"# Project\n\n{line}\n"})
-                res = self.run_merge()
+                res = self.run_merge(question=None, thread=None)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(len(self.gh_merge_calls()), 1)
 
