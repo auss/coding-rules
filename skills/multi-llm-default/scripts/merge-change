@@ -5,11 +5,12 @@ Usage: merge-change --pr URL --commit FULL_SHA [--question FILE] [--thread ID]
 
 Run it in the checkout of the change. --question is a file with the exact text of the merge question, whose last line
 is "Merge URL at commit FULL_SHA?". --thread is the T3 thread in which the user answered it (default:
-$T3CODE_THREAD_ID). Only a project that opted out of the question needs neither. A URL that ends in /pull/N is a pull request on GitHub, read and merged through gh; one
-that ends in /-/merge_requests/N is a merge request on GitLab, through glab.
+$T3CODE_THREAD_ID). Only a project that opted out of the question needs neither. A URL that ends in /pull/N is a pull
+request on GitHub, read and merged through gh; one that ends in /-/merge_requests/N is a merge request on GitLab,
+through glab.
 
-It merges only when all of this holds, looked at in this order. The state and the checks are looked at once more
-before the approval, which is read last, right before the merge:
+It merges only when all of this holds, looked at in this order. The state, the checks and the review are
+looked at once more before the approval, which is read last, right before the merge:
   state     the PR is open, its head is the commit, it is no draft and has no conflicts, and the forge names no blocker
   checks    there is at least one check, and every check, optional ones too, passes or is skipped
   origin    the remote `origin` of this checkout is the PR's repository
@@ -23,9 +24,9 @@ docs/research/. No option skips a rule. It is safe to run again after a cut-off.
 
 Exit codes:
   0  merged, or it was already merged at this commit
-  2  usage error, or a command failed or its output could not be read; after a failed merge call the PR may still be
-     merged, and the reason then says so
-  3  refused, by a rule above or by the forge: nothing was merged
+  2  usage error, or a command failed or its output could not be read; when that was the merge call, the PR may still
+     be merged, and the reason says so
+  3  refused: nothing was merged
   4  the forge accepted the merge, now or in an earlier run, but has not finished it
 Every exit other than 0 prints the reason on stderr.
 
@@ -49,9 +50,6 @@ from urllib.parse import quote, urlsplit
 
 READ_TIMEOUT = 60
 MERGE_TIMEOUT = 15 * 60
-# A failed merge call in which the forge, or gh itself before the call, clearly said no. After any other failure, such as
-# a lost connection, the forge may still merge.
-SAID_NO = re.compile(r"HTTP 4(?!08)\d\d|GraphQL: (?!Something went wrong)|is not mergeable")
 MAX_LOOKS = 20
 OPT_OUT = "Captain-run changes merge without asking the user."
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -496,7 +494,9 @@ def merge_change(forge, url, commit, thread, question_file, pause):
     check_checks(forge.checks(commit))
     # Last, because the looks above can take a minute, in which the user may answer "Hold" and the project may change.
     repository = forge.repository()
-    if not opted_out(tip_of(repository.default_branch)):
+    default_tip = tip_of(repository.default_branch)
+    check_review(commit, default_tip)
+    if not opted_out(default_tip):
         check_approval(url, commit, thread, question_file)
     merge = forge.merge(commit, repository)
     check_merged(forge, commit, merge, pause)
@@ -518,10 +518,10 @@ def check_merged(forge, commit, merge, pause):
         return
     if merge.code == 0 or view.state == "LOCKED":
         raise Stop(4, f"{forge.name} accepted the merge but has not finished it, run this again later")
-    if not SAID_NO.search(message(merge)):
-        raise failed(f"it is not known whether {forge.name} accepted the merge, run this again: {message(merge)}")
+    # The error text does not tell reliably whether the forge said no or may still merge.
     problem = f"{view.problem}: " if view.problem else ""
-    raise refused(f"{forge.name} did not merge the PR: {problem}{message(merge)}")
+    raise failed(f"the merge call failed and the PR is still open, it is not known whether {forge.name} will merge it, "
+                 f"run this again: {problem}{message(merge)}")
 
 
 def main():

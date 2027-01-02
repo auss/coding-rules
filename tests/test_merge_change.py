@@ -933,6 +933,12 @@ class MergeChangeTestBase(unittest.TestCase):
             state["pr_views"] = pr_views
         self.gh_state.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
+    def _switch_default_branch(self, name):
+        """A command that makes another branch the default one on the fake GitHub."""
+        code = ("import json, sys; p = sys.argv[1]; s = json.load(open(p)); "
+                "s['repo']['defaultBranchRef'] = {'name': sys.argv[2]}; json.dump(s, open(p, 'w'))")
+        return [sys.executable, "-c", code, str(self.gh_state), name]
+
     def _views_with_a_slow_last_look(self, meanwhile):
         """The answers to the looks at a PR: ready, then not known yet while the command runs, then ready again."""
         ready = {"state": "OPEN", "headRefOid": self.commit_sha, "isDraft": False, "mergeable": "MERGEABLE",
@@ -1256,11 +1262,12 @@ class MergeChangeGitHubTest(MergeChangeTestBase):
         self.assertTrue(res.stderr.strip())
         self.assertEqual(len(self.gh_merge_calls()), 1)
 
-    def test_github_merge_call_fails_while_open_exits_3(self):
+    def test_github_merge_call_fails_while_open_exits_2(self):
         self._configure_gh(merge_behavior="fail_open")
         res = self.run_merge()
-        self.assertEqual(res.returncode, 3, res.stderr)
-        self.assertTrue(res.stderr.strip())
+        self.assertEqual(res.returncode, 2, res.stderr)
+        self.assertIn("not known", res.stderr)
+        self.assertIn("is not mergeable", res.stderr)
         self.assertEqual(len(self.gh_merge_calls()), 1)
 
     def test_github_run_again_while_the_pr_is_in_the_merge_queue_exits_4(self):
@@ -1270,9 +1277,9 @@ class MergeChangeGitHubTest(MergeChangeTestBase):
             self.assertEqual(res.returncode, 4, res.stderr)
         self.assertEqual(len(self.gh_merge_calls()), 1)
 
-    def test_github_merge_call_without_a_clear_refusal_exits_2(self):
+    def test_github_merge_call_that_fails_on_the_way_exits_2(self):
         for said in ("error connecting to api.github.com", "HTTP 502: Bad Gateway (https://api.github.com/graphql)",
-                     "GraphQL: Something went wrong while executing your query on 2027-01-02.", ""):
+                     "GraphQL: Internal server error (mergePullRequest)", ""):
             with self.subTest(said=said):
                 self._configure_gh(merge_behavior=f"says {said}")
                 res = self.run_merge()
@@ -1490,14 +1497,15 @@ class MergeChangeGitLabTest(MergeChangeTestBase):
         self._configure_glab(mr={"state": "locked", "sha": self.base_sha})
         self.assert_refused(self.run_merge(pr=self.mr_url), "commit")
 
-    def test_gitlab_merge_call_fails_while_open_exits_3(self):
+    def test_gitlab_merge_call_fails_while_open_exits_2(self):
         self._configure_glab(merge_behavior="fail_open")
         res = self.run_merge(pr=self.mr_url)
-        self.assertEqual(res.returncode, 3, res.stderr)
-        self.assertTrue(res.stderr.strip())
+        self.assertEqual(res.returncode, 2, res.stderr)
+        self.assertIn("not known", res.stderr)
+        self.assertIn("cannot be merged", res.stderr)
         self.assertEqual(len(self.glab_merge_calls()), 1)
 
-    def test_gitlab_merge_call_without_a_clear_refusal_exits_2(self):
+    def test_gitlab_merge_call_that_fails_on_the_way_exits_2(self):
         self._configure_glab(merge_behavior="bad gateway")
         res = self.run_merge(pr=self.mr_url)
         self.assertEqual(res.returncode, 2, res.stderr)
@@ -1883,6 +1891,20 @@ class MergeChangeReviewTest(MergeChangeTestBase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(len(self.gh_merge_calls()), 1)
 
+    def test_review_needed_once_another_branch_is_the_default_during_the_last_look(self):
+        # The code is on the default branch already and the PR adds only documentation, until the default is a branch
+        # without that code.
+        self._clear_reviews()
+        self._git(["branch", "release", self.DEFAULT_BRANCH], cwd=self.bare)
+        self._git(["push", "-q", "origin", f"{self.commit_sha}:refs/heads/{self.DEFAULT_BRANCH}"])
+        self.commit_sha = self._make_feature_commit({"README.md": "# Only documentation\n"})
+        self._approve_current()
+        res = self.run_merge()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.gh_log.unlink()
+        self._configure_gh(pr_views=self._views_with_a_slow_last_look(self._switch_default_branch("release")))
+        self.assert_refused(self.run_merge(), "no finished review")
+
     def test_review_fetches_commit_from_origin_when_missing_locally(self):
         # Push a doc-only commit onto origin/feature from another clone so local repo lacks it.
         remote_sha = self._push_to_bare_branch("feature", {"README.md": "# Remote doc update\n"})
@@ -1980,10 +2002,7 @@ sys.exit(code)
     def test_opt_out_of_a_branch_that_stops_being_the_default_during_the_last_look_refused(self):
         self._git(["branch", "release", self.DEFAULT_BRANCH], cwd=self.bare)
         self._push_to_bare_branch(self.DEFAULT_BRANCH, {"AGENTS.md": f"# Project\n\n{OPT_OUT_LINE}\n"})
-        switch = ("import json, sys; p = sys.argv[1]; s = json.load(open(p)); "
-                  "s['repo']['defaultBranchRef'] = {'name': 'release'}; json.dump(s, open(p, 'w'))")
-        self._configure_gh(pr_views=self._views_with_a_slow_last_look(
-            [sys.executable, "-c", switch, str(self.gh_state)]))
+        self._configure_gh(pr_views=self._views_with_a_slow_last_look(self._switch_default_branch("release")))
         self.assert_refused(self.run_merge(), "approv")
 
     def test_opt_out_similar_line_refused(self):
