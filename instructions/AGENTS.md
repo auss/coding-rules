@@ -27,8 +27,8 @@
 
 Only for a T3 Code captain, a thread that talks and delegates and has no shell:
 
-- Start one worktree child thread per change. Pass the user's request on verbatim, and tell the child that it is the Orchestrator of a captain-run change and may start workers.
-- Never answer a launch-plan or merge question for the user, also not through a tool that answers pending requests.
+- Start one worktree child thread per change. Pass the user's request on verbatim, and tell the child that it is the Orchestrator of a captain-run change and may start workers. Mark everything you add to the request as your own suggestion, and name the decisions that are still open.
+- Never answer a question for the user, such as a design, launch-plan or merge question, also not through a tool that answers pending requests.
 
 ## Delivery
 
