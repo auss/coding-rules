@@ -513,6 +513,9 @@ def check_merged(forge, commit, merge, pause):
     if view.state not in ("OPEN", "LOCKED", "MERGED"):
         raise failed(f"the merge was sent to {forge.name}, but the PR is {view.state.lower()} now, look at it there")
     if view.head != commit:
+        if merge.code != 0 and view.state != "MERGED":
+            raise failed(f"the merge call failed and the PR is {view.state.lower()} at {view.head} now, it is not known "
+                         f"whether {forge.name} will merge the commit {commit}, run this again: {message(merge)}")
         raise refused(f"the PR is {view.state.lower()} at {view.head}, not at the commit {commit}")
     if view.state == "MERGED":
         return
