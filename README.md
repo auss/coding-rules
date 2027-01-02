@@ -15,13 +15,13 @@ Launch plan (2 workers):
 Approve?
 ```
 
-For work that exceeds one change, the owner can use `/wayfinder`, `/to-spec`, or `/to-tickets`.
+For work too big or too vague for one change, the main agent can start `wayfinder`, `to-spec`, or `to-tickets` on its own judgment or at the owner's request.
 
 ## What is here
 
 | Path | What it is |
 | --- | --- |
-| [instructions/AGENTS.md](instructions/AGENTS.md) | Global instructions every harness loads, including the Multi-LLM default rule and the rules for captain threads |
+| [instructions/AGENTS.md](instructions/AGENTS.md) | Global instructions every harness loads, including the Multi-LLM default, planning skills, and captain threads |
 | [hooks/](hooks/) | Global commit message checks and pass-through hooks for repository hooks |
 | [roles.json](roles.json) | The role table generated from `factory/`: candidates per role, the tier, review, and tests rules Jev applies, effort caps, excluded families, worker limit, and the quota names and limits of each provider |
 | [factory/](factory/), [schemas/](schemas/) | The roles, candidates, limits, and workflow in Open Factory Spec format, plus the workflow text, with their validation schemas |
@@ -41,11 +41,14 @@ git clone https://github.com/auss/coding-rules ~/coding-rules
 npx skills add mattpocock/skills --skill code-review --global
 npx skills add mattpocock/skills --skill grilling --global
 npx skills add mattpocock/skills --skill diagnosing-bugs --global
+npx skills add mattpocock/skills --skill wayfinder --global
+npx skills add mattpocock/skills --skill to-spec --global
+npx skills add mattpocock/skills --skill to-tickets --global
 ```
 
 `link-instructions` links `instructions/AGENTS.md` into every installed harness, `roles.json` to `~/.agents/roles.json`, and every skill of this repo into `~/.agents/skills` (read by Codex, opencode, and pi), `~/.claude/skills`, and `~/.gemini/config/skills` (read by agy). It sets global `core.hooksPath` to this clone's `hooks/` directory unless another global hooks path is already configured. It repairs stale links, never overwrites a real file or folder, refuses to run from a git worktree, and is safe to re-run.
 
-Update this repo's files with one command, `git -C ~/coding-rules pull --ff-only`. The clone is only pulled, never edited. Re-run `link-instructions` when a pull adds a skill, and after you sign in to a CLI for the first time: it skips a CLI whose settings folder does not exist yet, and some CLIs create theirs at the first sign-in. The skills from mattpocock/skills do not update by themselves: run `npx skills update code-review grilling diagnosing-bugs -g` on each machine.
+Update this repo's files with one command, `git -C ~/coding-rules pull --ff-only`. The clone is only pulled, never edited. Re-run `link-instructions` when a pull adds a skill, and after you sign in to a CLI for the first time: it skips a CLI whose settings folder does not exist yet, and some CLIs create theirs at the first sign-in. The skills from mattpocock/skills do not update by themselves: run `npx skills update code-review grilling diagnosing-bugs wayfinder to-spec to-tickets -g` on each machine.
 
 A machine that installed this repo before the workflow `crew` and the skill `home-thread` were removed still has their leftovers: a link to `home-thread` in each skill folder, and T3's copy of `crew.ts`. `link-instructions` does not remove the links of a deleted skill, so remove the leftovers once by hand. First check for unfinished runs of `crew` or `crew-watch`, because a run replays `~/.t3/workflows/crew.ts` and uses the installed scripts:
 
@@ -99,7 +102,7 @@ Steps for the agent:
    - `refused: a real file is there` or `a real folder is there`: show the path, and move or remove it only with the owner's approval. Then re-run.
    - `refused: could not read` or `could not set`: show the Git error.
    - `skipped: global core.hooksPath is already ...`: ask whether to keep that path or use this repo's hooks. To use this repo's, run `git config --global --unset core.hooksPath` and re-run. To keep it, go on once the exit code is 0.
-3. **Skills.** Run the three `npx skills add` commands from [Install](#install) without prompts: start each with `npx -y` and end it with `-y`. Done when `npx -y skills list -g` lists all three.
+3. **Skills.** Run the `npx skills add` commands from [Install](#install) without prompts: start each with `npx -y` and end it with `-y`. Done when `npx -y skills list -g` lists all six skills.
 4. **Jev key.** If `~/.config/coding-rules/env` does not exist, create it with the command in [Install](#install); on an existing file that command would erase the key. Get the key through the harness's secret prompt and write it to that file as `TYPESAFE_API_KEY=<key>` without printing it. Without a secret prompt, ask the owner to run `${EDITOR:-nano} ~/.config/coding-rules/env` and add that line. Never ask for the key in chat or print the file. Done when the owner says the key is set or chooses to go without it.
 5. **Test.** In `~/coding-rules`, run `~/.agents/skills/multi-llm-default/scripts/plan-workers scout`. Done when it exits 0 and prints a launch plan. It starts no worker.
 6. **Report.** Tell the owner what was linked and skipped, and to restart open agent sessions so that they load the instructions. If a CLI is still to be installed or signed in to for the first time, `link-instructions` must run again after that.
