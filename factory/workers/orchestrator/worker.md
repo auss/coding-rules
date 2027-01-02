@@ -46,14 +46,14 @@ Run from the repository:
 
 - `--spec` is a file with what was asked for, which the reviewer checks the change against. With a ticket, write its full text there, and the parts of a parent spec that it names. Without one, pass the task file. Put no secrets in it.
 - The reviewer runs the installed skill `code-review` ([mattpocock/skills](https://github.com/mattpocock/skills)). `review-change` prints the version it uses, and exits 2 with the install command when the skill is missing: show that to the owner.
-- Pass `--author-model` once for every model that wrote part of the change: your own first, then every implementer's and test writer's. The reviewer comes from none of their families.
+- Pass `--author-model` once for every model that wrote part of the change: your own first, then every implementer's and test writer's. The reviewer comes from none of their families. When an author model is not in the role table, add `--author-family <model>=<family>` once for each such model.
 - When every reviewer family wrote part of the change, a fresh model from the family that wrote the smaller share reviews instead, and the output says so. Name that author with `--minor-author <model>` (one of the `--author-model` values); you know who wrote what, git does not. Without it, your own model (the first `--author-model`) counts as the minor author, so your family reviews. If your family has no reviewer, another author family is used, and the output says why.
 - When the machine's vendor list or the project override allows only one model family and it wrote part of the change, a model of that family reviews: one that is not an author model or, when there is none or none passes the capacity check, a fresh session of an author model. The output says which. That is weaker than a cross-family review.
 - It plans that reviewer, writes the brief from the diff, runs the reviewer, and prints its report. A lone reviewer needs no approval.
 - For committed work, add `--base <ref>`, for example the branch point.
 - Exit 3 means the owner must decide (no reviewer left at all, or the reviewer's quota fails the capacity check): show the owner its message and ask. This is the gate `reviewer_choice`.
 - Exit 4 means the reviewer's login was refused. Then, and when the reviewer's login runs out, exclude that login and rerun, by the same rules as in "Start a worker".
-- Exit 2 names what is wrong: an argument, the spec file, the missing skill, or a project or machine file. If it asks for `--author-family`, pass the role table's name it lists.
+- Exit 2 names what is wrong: an argument, the spec file, the missing skill, or a project or machine file. If it asks for `--author-family`, pass `--author-family <model>=<family>` for each unlisted author model, using the family name the message lists.
 - **Inside T3 Code**, add `--plan-only`. It prints JSON with the reviewer's model and effort and a brief file. Start the reviewer with T3's delegation tool on that model and effort (and `t3Instance`, when given), with the brief file's content as the task, so the owner sees it as a child thread.
 - Fix the findings. Run `review-change` again when a fix is substantial.
 

@@ -158,6 +158,25 @@ class ReviewChange(unittest.TestCase):
         self.assertEqual(out.returncode, 2)
         self.assertIn("anthropic", out.stderr)
 
+    def test_several_author_families_are_forwarded_to_plan_workers(self):
+        self.change()
+        table = json.loads(self.roles.read_text())
+        table["roles"]["reviewer"].append(
+            {"model": "gemini-3.8-pro", "effort": "low", "family": "gemini", "quota": "agy"}
+        )
+        self.roles.write_text(json.dumps(table))
+        self.quota.write_text(json.dumps(quota(codex=50, claude=50, agy=50)))
+        out = self.review(
+            "--author-model", "gpt-6.3-astra", "--author-family", "gpt-6.3-astra=gpt",
+            "--author-model", "claude-opus-5-7", "--author-family", "claude-opus-5-7=claude",
+            "--plan-only",
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        plan = json.loads(out.stdout)
+        self.assertEqual(plan["reviewer"]["family"], "gemini")
+        self.assertIsNone(plan["reviewerFallback"])
+        self.assertEqual(list(self.record.iterdir()), [])
+
     def test_no_author_model_reviews_when_a_fresh_model_in_the_fallback_family_exists(self):
         self.change()
         out = self.review("--author-model", "gpt-6.2-sol", "--author-model", "claude-sonnet-5-6",

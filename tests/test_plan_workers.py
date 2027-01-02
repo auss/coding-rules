@@ -192,7 +192,90 @@ class PlanWorkers(unittest.TestCase):
         out = self.run_raw("--author-model", "gpt-6.2-sol", "--author-model", "glm-5.3-flash",
                            "--author-family", "gpt", "reviewer")
         self.assertEqual(out.returncode, 2)
+        self.assertEqual(out.stdout, "")
         self.assertIn("exactly one --author-model", out.stderr)
+        self.assertIn("MODEL=FAMILY", out.stderr)
+
+    def with_extra_reviewers(self):
+        table = json.loads(json.dumps(GLOBAL))
+        table["roles"]["reviewer"] += [
+            {"model": "glm-5.3", "effort": "high", "family": "glm", "quota": "zai"},
+            {"model": "gemini-3.8-pro", "effort": "low", "family": "gemini", "quota": "agy"},
+        ]
+        return table
+
+    def test_unlisted_author_with_two_listed_authors_picks_other_family_reviewer(self):
+        plan = self.plan(
+            "--author-model", "gpt-6.3-astra", "--author-family", "gpt-6.3-astra=gpt",
+            "--author-model", "claude-opus-5-6", "--author-model", "glm-5.3-flash",
+            "reviewer", roles=self.with_extra_reviewers(),
+        )
+        [w] = plan["workers"]
+        self.assertEqual((w["role"], w["family"]), ("reviewer", "gemini"))
+        self.assertIsNone(plan["reviewerFallback"])
+
+    def test_two_unlisted_authors_of_different_families_pick_other_family_reviewer(self):
+        plan = self.plan(
+            "--author-model", "gpt-6.3-astra", "--author-family", "gpt-6.3-astra=gpt",
+            "--author-model", "claude-opus-5-7", "--author-family", "claude-opus-5-7=claude",
+            "reviewer", roles=self.with_extra_reviewers(),
+        )
+        [w] = plan["workers"]
+        self.assertEqual(w["role"], "reviewer")
+        self.assertNotIn(w["family"], {"gpt", "claude"})
+        self.assertIsNone(plan["reviewerFallback"])
+
+    def test_invalid_author_family_options_are_refused(self):
+        cases = [
+            ("unknown_family",
+             ["--author-model", "gpt-6.3-astra", "--author-model", "claude-opus-5-6",
+              "--author-family", "gpt-6.3-astra=anthropic"],
+             "anthropic"),
+            ("contradicts_table",
+             ["--author-model", "gpt-6.2-sol", "--author-model", "claude-opus-5-6",
+              "--author-family", "gpt-6.2-sol=claude"],
+             "claude"),
+            ("model_not_an_author",
+             ["--author-model", "gpt-6.2-sol", "--author-model", "claude-opus-5-6",
+              "--author-family", "ghost-model=gpt"],
+             "ghost-model"),
+            ("empty_model",
+             ["--author-model", "gpt-6.3-astra", "--author-model", "claude-opus-5-6",
+              "--author-family", "=gpt"],
+             "=gpt"),
+            ("empty_family",
+             ["--author-model", "gpt-6.3-astra", "--author-model", "claude-opus-5-6",
+              "--author-family", "gpt-6.3-astra="],
+             "gpt-6.3-astra="),
+            ("conflicting_families_for_one_model",
+             ["--author-model", "gpt-6.3-astra", "--author-model", "claude-opus-5-6",
+              "--author-family", "gpt-6.3-astra=gpt", "--author-family", "gpt-6.3-astra=claude"],
+             "gpt-6.3-astra"),
+            ("bare_family_with_several_authors",
+             ["--author-model", "gpt-6.2-sol", "--author-model", "glm-5.3-flash",
+              "--author-family", "gpt"],
+             "gpt"),
+        ]
+        for label, args, offending in cases:
+            with self.subTest(label=label):
+                out = self.run_raw(*args, "reviewer")
+                self.assertEqual(out.returncode, 2, out.stderr)
+                self.assertEqual(out.stdout, "")
+                self.assertIn(offending, out.stderr)
+
+    def test_unlisted_or_ambiguous_author_message_shows_model_equals_flag(self):
+        unlisted = self.run_raw("--author-model", "gpt-6.3-astra", "--author-model", "claude-opus-5-6", "reviewer")
+        self.assertEqual(unlisted.returncode, 2)
+        self.assertEqual(unlisted.stdout, "")
+        self.assertIn("--author-family gpt-6.3-astra=", unlisted.stderr)
+        self.assertIn("gpt", unlisted.stderr)
+
+        table = json.loads(json.dumps(GLOBAL))
+        table["roles"]["scout"] = [{"model": "gpt-6.2-sol", "family": "claude", "quota": "claude"}]
+        ambiguous = self.run_raw("--author-model", "gpt-6.2-sol", "reviewer", roles=table)
+        self.assertEqual(ambiguous.returncode, 2)
+        self.assertEqual(ambiguous.stdout, "")
+        self.assertIn("--author-family gpt-6.2-sol=", ambiguous.stderr)
 
     def test_reviewer_differs_from_the_family_of_the_planned_implementer(self):
         plan = self.plan("implementer-hard", "reviewer", quota_data=quota(codex=10, claude=90))
