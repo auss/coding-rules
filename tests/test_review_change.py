@@ -833,6 +833,24 @@ class ReviewChange(unittest.TestCase):
         ).stdout
         self.assertEqual(untracked_blob, "u = 3\n")
 
+    def test_change_json_sees_an_edit_made_in_the_moment_the_index_was_written(self):
+        # Git compares such a file's content only while the index is not newer than the file.
+        app, index = self.repo / "app.py", self.repo / ".git/index"
+        moment = (1_700_000_000 * 10**9,) * 2
+        subprocess.run(["git", "-C", str(self.repo), "config", "core.trustctime", "false"], check=True)
+        os.utime(app, ns=moment)
+        subprocess.run(["git", "-C", str(self.repo), "add", "app.py"], check=True)
+        app.write_text("x = 2\n", encoding="utf-8")
+        os.utime(app, ns=moment)
+        os.utime(index, ns=moment)
+        (self.repo / "other.py").write_text("o = 1\n", encoding="utf-8")
+        out = self.review("--author-model", "claude-opus-5-6", "--plan-only")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        tree = json.loads((Path(json.loads(out.stdout)["brief"]).parent / "change.json").read_text())["tree"]
+        shown = subprocess.run(["git", "-C", str(self.repo), "show", f"{tree}:app.py"],
+                               capture_output=True, text=True, check=True).stdout
+        self.assertEqual(shown, "x = 2\n")
+
     def test_real_index_and_working_files_are_untouched_by_review_change(self):
         (self.repo / ".gitignore").write_text("*.ignored\n", encoding="utf-8")
         (self.repo / "staged.py").write_text("s = 1\n", encoding="utf-8")

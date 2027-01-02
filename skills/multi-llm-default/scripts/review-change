@@ -66,10 +66,11 @@ def git(root, *args, **env):
 def reviewed_change(root, git_dir):
     """The commit of HEAD and the git tree of the working files, uncommitted and untracked ones included."""
     with tempfile.TemporaryDirectory() as folder:
-        # A copy of the index, so that the real one stays as it is.
+        # A copy of the index, so that the real one stays as it is. It keeps the time of the index: git needs that to
+        # notice a file that was edited in the moment the index was written.
         index = Path(folder) / "index"
         if (git_dir / "index").exists():
-            shutil.copyfile(git_dir / "index", index)
+            shutil.copy2(git_dir / "index", index)
         git(root, "add", "--all", GIT_INDEX_FILE=str(index))
         tree = git(root, "write-tree", GIT_INDEX_FILE=str(index)).strip()
     return {"head": git(root, "rev-parse", "HEAD").strip(), "tree": tree}
