@@ -77,7 +77,7 @@ Run by: you
 
 Look up the facts yourself, including what the code and ticket already tell you.
 
-If the work is too big or too vague for one change, stop. Ask the owner to run `/wayfinder` when the way is unclear, `/to-spec` to capture an agreed direction, or `/to-tickets` to split large, understood work. Only the owner can start these three skills.
+If the work is too big or too vague for one change, stop the change and follow "Planning skills" in the global instructions to run the fitting skill.
 
 For a clear request or ticket, write the task file without asking the owner.
 

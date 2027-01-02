@@ -31,7 +31,7 @@ The agent that received the owner's request in Claude Code or Codex, directly or
 _Avoid_: root, parent, control plane, step orchestrator
 
 **Captain**:
-A T3 Code thread that only talks with the owner and delegates; it has no shell. It passes each request on verbatim to one child thread per change, which is that change's Orchestrator, and never answers a question for the owner.
+A T3 Code thread that only talks with the owner and delegates; it has no shell. It passes each request on verbatim to one child thread per change, which is that change's Orchestrator. It also starts a child for a planning run, with separate children for `wayfinder` decision tickets. It never answers a question for the owner.
 _Avoid_: orchestrator (that is the child)
 
 **Worker**:
