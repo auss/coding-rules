@@ -205,7 +205,8 @@ BLOCKERS = {
     "need_rebase": "its branch needs a rebase on the current target branch",
 }
 # A job in one of these works or soon will, also in a pipeline that has ended: somebody started it again.
-ACTIVE_JOBS = ("waiting_for_resource", "waiting_for_callback", "preparing", "pending", "running")
+# A canceling job still runs its after_script.
+ACTIVE_JOBS = ("waiting_for_resource", "waiting_for_callback", "preparing", "pending", "running", "canceling")
 # A job in one of these has not started. A pipeline that has ended, or waits for a person, never starts it by itself.
 WAITING_JOBS = ("created", "scheduled")
 MR_STATES = {"opened": "OPEN", "merged": "MERGED", "closed": "CLOSED", "locked": "LOCKED"}
@@ -229,7 +230,7 @@ def job_bucket(status, optional, pipeline):
         return "skipping"
     if status == "manual":
         return "skipping" if optional else "manual"
-    if status in ("failed", "canceled", "canceling"):
+    if status in ("failed", "canceled"):
         return "skipping" if optional else "fail" if status == "failed" else "cancel"
     if status in ACTIVE_JOBS:
         return "pending"
@@ -269,7 +270,9 @@ class GitLab:
         pipeline = mr.get("head_pipeline")
         if pipeline is None:
             return []
-        number, sha, status = fields(pipeline, "glab api (pipeline)", id=int, sha=str, status=str)
+        # The pipeline of a merge request from a fork can belong to the fork.
+        number, owner, sha, status = fields(pipeline, "glab api (pipeline)", id=int, project_id=int, sha=str,
+                                            status=str)
         # Right after a push GitLab still shows the pipeline of the commit before.
         if sha != commit:
             return [Check("pipeline of this commit", "pending")]
@@ -278,7 +281,7 @@ class GitLab:
         own = PIPELINE_BUCKETS.get(status, "pending")
         # One JSON object per line: plain pages would be several arrays after each other.
         source = "glab api (jobs)"
-        lines = need(self.api(f"{self.project}/pipelines/{number}/jobs?per_page=100", "--paginate",
+        lines = need(self.api(f"projects/{owner}/pipelines/{number}/jobs?per_page=100", "--paginate",
                               "--output", "ndjson")).split("\n")
         jobs = [fields(parse(line, source), source, name=str, status=str, allow_failure=bool)
                 for line in lines if line.strip()]
@@ -471,12 +474,12 @@ def merge_change(forge, url, commit, thread, question_file, pause):
     check_state(view, commit)
     check_checks(forge.checks(commit))
     check_origin(forge)
-    repository = forge.repository()
-    check_review(commit, tip_of(repository.default_branch))
+    check_review(commit, tip_of(forge.repository().default_branch))
     # A check may have started again, or an approval on the forge may be gone, while the rest was read.
     check_state(settled_view(forge, pause), commit)
     check_checks(forge.checks(commit))
-    # Last, because the looks above can take a minute, in which the user may answer "Hold".
+    # Last, because the looks above can take a minute, in which the user may answer "Hold" and the project may change.
+    repository = forge.repository()
     if not opted_out(tip_of(repository.default_branch)):
         check_approval(url, commit, thread, question_file)
     merge = forge.merge(commit, repository)
@@ -495,6 +498,8 @@ def check_merged(forge, commit, merge, pause):
         raise refused(f"the PR is {view.state.lower()} at {view.head}, not at the commit {commit}")
     if view.state == "MERGED":
         return
+    if view.state not in ("OPEN", "LOCKED"):
+        raise failed(f"the merge was sent to {forge.name}, but the PR is {view.state.lower()} now, look at it there")
     if merge.code == 0 or view.state == "LOCKED":
         raise Stop(4, f"{forge.name} accepted the merge but has not finished it, run this again later")
     problem = f"{view.problem}: " if view.problem else ""

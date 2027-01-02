@@ -400,6 +400,10 @@ def parse_glab_api_args(argv):
     }
 
 
+def expected_path_prefix(state):
+    return "projects/" + urllib.parse.quote(state["expected_path"], safe="")
+
+
 def http_error(code, reason, body):
     print(json.dumps(body))
     print(f"glab: {code} {reason} (HTTP {code})", file=sys.stderr)
@@ -448,9 +452,17 @@ def main():
         print(msg, file=sys.stderr)
         return 1
 
-    expected_prefix = "projects/" + urllib.parse.quote(state["expected_path"], safe="")
+    expected_prefix = expected_path_prefix(state)
     split = urllib.parse.urlsplit(endpoint)
     path_part = split.path
+    # A pipeline is found only under the project that owns it, which is the fork for a pipeline that ran there.
+    owner = (state["mr"]["head_pipeline"] or {}).get("project_id")
+    m_owner = re.match(r"projects/(\d+)(?=/pipelines/)", path_part)
+    if m_owner and int(m_owner.group(1)) == owner:
+        path_part = expected_path_prefix(state) + path_part[m_owner.end():]
+    elif owner != state["project"]["id"] and "/pipelines/" in path_part:
+        log_call(log_entry)
+        return http_error(404, "Not Found", {"message": "404 Not found"})
     qs = urllib.parse.parse_qs(split.query, keep_blank_values=True)
     if path_part != expected_prefix and not path_part.startswith(expected_prefix + "/"):
         msg = f"fake glab: wrong project path in endpoint {endpoint!r}, expected prefix {expected_prefix!r}"
@@ -553,6 +565,11 @@ def main():
             return 0
         if behavior == "queued":
             print(json.dumps({"iid": mr["iid"], "state": mr["state"], "sha": mr["sha"], "web_url": mr["web_url"]}))
+            return 0
+        if behavior.startswith("becomes "):
+            state["mr"]["state"] = behavior[len("becomes "):]
+            save_state(state)
+            print(json.dumps({"iid": mr["iid"], "state": state["mr"]["state"], "sha": mr["sha"]}))
             return 0
         if behavior == "fail_merged":
             state["mr"]["state"] = "merged"
@@ -938,7 +955,7 @@ class MergeChangeTestBase(unittest.TestCase):
             "has_conflicts": False,
             "detailed_merge_status": "mergeable",
             "head_pipeline": {
-                "id": 100,
+                "id": 100, "project_id": 11,
                 "sha": self.commit_sha,
                 "status": "success",
                 "web_url": f"https://{self.GITLAB_HOST}/{self.GITLAB_PATH}/-/pipelines/100",
@@ -947,6 +964,7 @@ class MergeChangeTestBase(unittest.TestCase):
         if mr:
             mr_obj.update(mr)
         proj_obj = {
+            "id": 11,
             "default_branch": self.DEFAULT_BRANCH,
             "squash_option": "default_on",
             "remove_source_branch_after_merge": True,
@@ -1398,6 +1416,14 @@ class MergeChangeGitLabTest(MergeChangeTestBase):
         self.assertTrue(res.stderr.strip())
         self.assertEqual(len(self.glab_merge_calls()), 1)
 
+    def test_gitlab_neither_open_nor_merged_after_the_merge_call_exits_2(self):
+        for state in ("closed", "archived"):
+            with self.subTest(state=state):
+                self._configure_glab(merge_behavior=f"becomes {state}")
+                res = self.run_merge(pr=self.mr_url)
+                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertIn(state, res.stderr)
+
     def test_gitlab_still_merging_from_an_earlier_run_exits_4_without_merge_call(self):
         self._configure_glab(mr={"state": "locked"})
         res = self.run_merge(pr=self.mr_url)
@@ -1472,19 +1498,19 @@ class MergeChangeGitLabTest(MergeChangeTestBase):
 
     def test_gitlab_skipped_pipeline_refused(self):
         self._configure_glab(
-            mr={"head_pipeline": {"id": 100, "sha": self.commit_sha, "status": "skipped", "web_url": ""}}
+            mr={"head_pipeline": {"id": 100, "project_id": 11, "sha": self.commit_sha, "status": "skipped", "web_url": ""}}
         )
         self.assert_refused(self.run_merge(pr=self.mr_url), "check", "pipeline")
 
     def test_gitlab_pipeline_of_another_commit_refused(self):
         self._configure_glab(
-            mr={"head_pipeline": {"id": 100, "sha": self.base_sha, "status": "success", "web_url": ""}}
+            mr={"head_pipeline": {"id": 100, "project_id": 11, "sha": self.base_sha, "status": "success", "web_url": ""}}
         )
         self.assert_refused(self.run_merge(pr=self.mr_url), "check", "pending", "pipeline")
 
     def test_gitlab_failed_child_pipeline_only_in_pipeline_status_refused(self):
         self._configure_glab(
-            mr={"head_pipeline": {"id": 100, "sha": self.commit_sha, "status": "failed", "web_url": ""}},
+            mr={"head_pipeline": {"id": 100, "project_id": 11, "sha": self.commit_sha, "status": "failed", "web_url": ""}},
             pipelines={"100": [{"name": "parent-ok", "status": "success", "allow_failure": False, "web_url": ""}]},
         )
         self.assert_refused(self.run_merge(pr=self.mr_url), "check", "fail", "pipeline")
@@ -1494,6 +1520,24 @@ class MergeChangeGitLabTest(MergeChangeTestBase):
             pipelines={"100": [{"name": "unit", "status": "failed", "allow_failure": False, "web_url": ""}]}
         )
         self.assert_refused(self.run_merge(pr=self.mr_url), "check", "fail")
+
+    def test_gitlab_optional_job_that_is_still_canceling_refused(self):
+        self._configure_glab(
+            pipelines={"100": [{"name": "deploy", "status": "canceling", "allow_failure": True, "web_url": ""}]}
+        )
+        self.assert_refused(self.run_merge(pr=self.mr_url), "deploy", "pending")
+
+    def test_gitlab_pipeline_that_ran_in_the_fork_is_read_there(self):
+        fork = {"id": 100, "project_id": 99, "sha": self.commit_sha, "status": "success"}
+        self._configure_glab(mr={"head_pipeline": fork})
+        res = self.run_merge(pr=self.mr_url)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self._configure_glab(
+            mr={"head_pipeline": fork},
+            pipelines={"100": [{"name": "unit", "status": "running", "allow_failure": False, "web_url": ""}]},
+        )
+        self.glab_log.unlink()
+        self.assert_refused(self.run_merge(pr=self.mr_url), "unit")
 
     def test_gitlab_unknown_job_status_refused(self):
         self._configure_glab(
@@ -1870,6 +1914,15 @@ sys.exit(code)
         ref = ["git", "-C", str(self.bare), "update-ref", f"refs/heads/{self.DEFAULT_BRANCH}"]
         subprocess.run([*ref, opted_out], check=True)
         self._configure_gh(pr_views=self._views_with_a_slow_last_look([*ref, removed]))
+        self.assert_refused(self.run_merge(), "approv")
+
+    def test_opt_out_of_a_branch_that_stops_being_the_default_during_the_last_look_refused(self):
+        self._git(["branch", "release", self.DEFAULT_BRANCH], cwd=self.bare)
+        self._push_to_bare_branch(self.DEFAULT_BRANCH, {"AGENTS.md": f"# Project\n\n{OPT_OUT_LINE}\n"})
+        switch = ("import json, sys; p = sys.argv[1]; s = json.load(open(p)); "
+                  "s['repo']['defaultBranchRef'] = {'name': 'release'}; json.dump(s, open(p, 'w'))")
+        self._configure_gh(pr_views=self._views_with_a_slow_last_look(
+            [sys.executable, "-c", switch, str(self.gh_state)]))
         self.assert_refused(self.run_merge(), "approv")
 
     def test_opt_out_similar_line_refused(self):
