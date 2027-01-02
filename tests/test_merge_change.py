@@ -1306,6 +1306,30 @@ class MergeChangeGitHubTest(MergeChangeTestBase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(len(self.gh_merge_calls()), 1)
 
+    def test_github_merged_by_somebody_else_during_the_looks_exits_0_without_merge_call(self):
+        pr = {"state": "OPEN", "headRefOid": self.commit_sha, "isDraft": False, "mergeable": "MERGEABLE",
+              "mergeStateStatus": "CLEAN"}
+        self._configure_gh(pr_views=[pr, {**pr, "state": "MERGED", "mergeable": "UNKNOWN",
+                                          "mergeStateStatus": "UNKNOWN"}])
+        res = self.run_merge()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("already merged", res.stdout)
+        self.assertEqual(self.gh_merge_calls(), [])
+
+    def test_github_merged_at_another_commit_during_the_looks_refused(self):
+        pr = {"state": "OPEN", "headRefOid": self.commit_sha, "isDraft": False, "mergeable": "MERGEABLE",
+              "mergeStateStatus": "CLEAN"}
+        self._configure_gh(pr_views=[pr, {**pr, "state": "MERGED", "headRefOid": self.base_sha}])
+        self.assert_refused(self.run_merge(), "merged", self.base_sha)
+
+    def test_github_closed_after_a_push_right_after_the_merge_call_exits_2(self):
+        pr = {"state": "OPEN", "headRefOid": self.commit_sha, "isDraft": False, "mergeable": "MERGEABLE",
+              "mergeStateStatus": "CLEAN"}
+        self._configure_gh(pr_views=[pr, pr, {**pr, "state": "CLOSED", "headRefOid": self.base_sha}])
+        res = self.run_merge()
+        self.assertEqual(res.returncode, 2, res.stderr)
+        self.assertIn("closed", res.stderr)
+
     def test_github_push_before_the_merge_refused(self):
         pr = {"state": "OPEN", "headRefOid": self.commit_sha, "isDraft": False, "mergeable": "MERGEABLE",
               "mergeStateStatus": "CLEAN"}

@@ -24,7 +24,7 @@ docs/research/. No option skips a rule. It is safe to run again after a cut-off.
 Exit codes:
   0  merged, or it was already merged at this commit
   2  usage error, or a command failed or its output could not be read
-  3  refused: nothing was merged
+  3  refused, by a rule above or by the forge: nothing was merged
   4  the forge accepted the merge, now or in an earlier run, but has not finished it
 Every exit other than 0 prints the reason on stderr.
 
@@ -318,7 +318,10 @@ def settled_view(forge, pause):
     return forge.view()
 
 
-def check_state(view, commit):
+def already_merged(view, commit):
+    """Whether the PR is merged at the commit. When it is not, it must be ready to be merged."""
+    if view.state == "MERGED" and view.head == commit:
+        return True
     if view.state == "LOCKED" and view.head == commit:
         raise Stop(4, "the PR is being merged at this commit already, run this again later")
     if view.state != "OPEN":
@@ -327,6 +330,7 @@ def check_state(view, commit):
         raise refused(f"the head of the PR is {view.head}, not the commit {commit}")
     if view.problem:
         raise refused(f"the PR cannot be merged: {view.problem}")
+    return False
 
 
 def check_checks(checks):
@@ -468,15 +472,15 @@ def check_approval(url, commit, thread, question_file):
 # The merge
 
 def merge_change(forge, url, commit, thread, question_file, pause):
-    view = settled_view(forge, pause)
-    if view.state == "MERGED" and view.head == commit:
-        return f"{url} was already merged at commit {commit}"
-    check_state(view, commit)
+    merged_before = f"{url} was already merged at commit {commit}"
+    if already_merged(settled_view(forge, pause), commit):
+        return merged_before
     check_checks(forge.checks(commit))
     check_origin(forge)
     check_review(commit, tip_of(forge.repository().default_branch))
     # A check may have started again, or an approval on the forge may be gone, while the rest was read.
-    check_state(settled_view(forge, pause), commit)
+    if already_merged(settled_view(forge, pause), commit):
+        return merged_before
     check_checks(forge.checks(commit))
     # Last, because the looks above can take a minute, in which the user may answer "Hold" and the project may change.
     repository = forge.repository()
@@ -494,12 +498,12 @@ def check_merged(forge, commit, merge, pause):
     except Stop as stop:
         raise failed(f"the merge was sent to {forge.name}, but its result could not be read, run this again: "
                      f"{stop}") from None
+    if view.state not in ("OPEN", "LOCKED", "MERGED"):
+        raise failed(f"the merge was sent to {forge.name}, but the PR is {view.state.lower()} now, look at it there")
     if view.head != commit:
         raise refused(f"the PR is {view.state.lower()} at {view.head}, not at the commit {commit}")
     if view.state == "MERGED":
         return
-    if view.state not in ("OPEN", "LOCKED"):
-        raise failed(f"the merge was sent to {forge.name}, but the PR is {view.state.lower()} now, look at it there")
     if merge.code == 0 or view.state == "LOCKED":
         raise Stop(4, f"{forge.name} accepted the merge but has not finished it, run this again later")
     problem = f"{view.problem}: " if view.problem else ""
