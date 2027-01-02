@@ -143,32 +143,6 @@ class Repo(unittest.TestCase):
         path = REPO / "skills/report-coding-rules-friction/SKILL.md"
         self.assertEqual(frontmatter(path).get("disable-model-invocation"), "true")
 
-    def test_home_thread_skill_is_owner_invoked_only(self):
-        path = REPO / "skills/home-thread/SKILL.md"
-        self.assertTrue(path.is_file(), f"missing {path.relative_to(REPO)}")
-        self.assertEqual(frontmatter(path).get("disable-model-invocation"), "true")
-
-    def test_home_thread_skill_launch_json_starts_work_safely(self):
-        path = REPO / "skills/home-thread/SKILL.md"
-        self.assertTrue(path.is_file(), f"missing {path.relative_to(REPO)}")
-        blocks = re.findall(r"(?ms)^```json[ \t]*\n(.*?)^```[ \t]*$", path.read_text())
-        self.assertEqual(len(blocks), 1, "expected exactly one ```json block")
-        payload = json.loads(blocks[0])
-        self.assertIsInstance(payload, dict)
-        self.assertEqual(
-            set(payload),
-            {"projectId", "title", "message", "workspaceStrategy", "notifyOnCompletion"},
-        )
-        self.assertNotIn("modelSelection", payload)
-        strategy = payload["workspaceStrategy"]
-        self.assertIsInstance(strategy, dict)
-        self.assertEqual(strategy.get("type"), "worktree")
-        self.assertIs(strategy.get("startFromOrigin"), True)
-        base_ref = strategy.get("baseRef")
-        self.assertIsInstance(base_ref, str)
-        self.assertTrue(base_ref.startswith("origin/"), base_ref)
-        self.assertIs(payload["notifyOnCompletion"], True)
-
     def test_friction_skill_files_only_into_this_repo(self):
         text = (REPO / "skills/report-coding-rules-friction/SKILL.md").read_text()
         commands = [l for l in text.splitlines() if re.search(r"\bgh (issue|label|search|pr|repo)\b", l)]

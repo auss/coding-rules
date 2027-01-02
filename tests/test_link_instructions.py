@@ -1,5 +1,4 @@
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -363,19 +362,19 @@ class LinkInstructions(unittest.TestCase):
         self.assertNotEqual(out.returncode, 2, out.stderr)
         self.assertTrue((self.home / ".claude/CLAUDE.md").is_symlink())
 
-    def test_links_home_thread_skill_from_clone_into_all_three_places(self):
-        source = REPO / "skills/home-thread"
-        self.assertTrue((source / "SKILL.md").is_file(), f"missing {(source / 'SKILL.md').relative_to(REPO)}")
+    def test_links_skill_from_clone_into_all_three_places(self):
         repo = self.make_clone("clone")
-        shutil.copytree(source, repo / "skills/home-thread")
+        skill_dir = repo / "skills/sample-skill"
+        skill_dir.mkdir(parents=True)
+        expected_text = "---\nname: sample-skill\n---\nSample skill\n"
+        (skill_dir / "SKILL.md").write_text(expected_text)
         (self.home / ".claude").mkdir()
         (self.home / ".gemini").mkdir()
         out = self.run_copy(repo)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        expected_text = (source / "SKILL.md").read_text()
-        for label, target in self.skill_places("home-thread"):
+        for label, target in self.skill_places("sample-skill"):
             self.assertTrue(target.is_symlink(), f"{label} ({target}) was not linked")
-            self.assertEqual(target.resolve(), (repo / "skills/home-thread").resolve())
+            self.assertEqual(target.resolve(), skill_dir.resolve())
             self.assertEqual((target / "SKILL.md").read_text(), expected_text)
             line = self.line_for(out.stdout, label)
             self.assertTrue(line.endswith(": linked"), line)

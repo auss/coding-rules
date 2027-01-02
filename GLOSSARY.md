@@ -16,10 +16,6 @@ _Avoid_: workflow (when meaning the route), flow
 The first stage of the blueprint: the orchestrator settles what to build and writes the task file. Open decisions go to the owner, work too big or vague for one change stops here, and a bug is reproduced and its cause proven before anything is planned. The original reproduction runs again after the fix.
 _Avoid_: planning (that is the next stage), discovery
 
-**crew**:
-The durable T3 workflow that takes one repository change through the blueprint, from the owner's words to a merged PR (on GitLab, a merged merge request), without an orchestrator session. It asks its questions as cards in the main thread, the thread that started it, and merges only on the owner's own answer. Its companion `crew-watch` posts a notice there when the run ends or needs a person.
-_Avoid_: team, fleet, launch plan (that is the list of workers the owner approves)
-
 **Benchmark**:
 A controlled comparison that gives several models the same past task from the same starting commit. The weekly scoring is not one: it judges work that happened anyway.
 _Avoid_: scoring, eval
@@ -36,7 +32,7 @@ _Avoid_: root, parent, control plane, step orchestrator
 
 **Captain**:
 A T3 Code thread that only talks with the owner and delegates; it has no shell. It passes each request on verbatim to one child thread per change, which is that change's Orchestrator, and never answers a question for the owner.
-_Avoid_: orchestrator (that is the child), home thread, crew
+_Avoid_: orchestrator (that is the child)
 
 **Worker**:
 A separate model session the orchestrator assigns a bounded piece of work to.
