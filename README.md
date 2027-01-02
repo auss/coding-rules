@@ -28,7 +28,6 @@ For work that exceeds one change, the owner can use `/wayfinder`, `/to-spec`, or
 | [bin/build-factory](bin/build-factory) | Validate a factory and write its generated files, `roles.json`, `skills/multi-llm-default/SKILL.md`, and `skills/multi-llm-default/references/review.md` (the reviewer's text), or check them with `--check` |
 | [skills/multi-llm-default](skills/multi-llm-default/SKILL.md) | The generated skill, its handwritten `references/brief.md`, and its handwritten scripts: `review-change` (the review of a change), `plan-workers` (the launch plan), `launch-worker` (runs a worker's CLI non-interactively), `merge-change` (merges a [captain-run](#captain) change) |
 | [skills/report-coding-rules-friction](skills/report-coding-rules-friction/SKILL.md) | Owner-invoked skill that files friction reports into this repo's issues, for triage |
-| [frontend/](frontend/) | A T3 Code custom frontend with one more page, Cooking: workflow runs and threads in one list ([Cooking page](#cooking-page)) |
 | [scoring/](scoring/RUN.md) | The weekly re-scoring of the role table from T3 history |
 | [GLOSSARY.md](GLOSSARY.md), [docs/adr/](docs/adr) | Vocabulary and the decisions behind the design |
 
@@ -61,6 +60,14 @@ for link in ~/.agents/skills/home-thread ~/.claude/skills/home-thread ~/.gemini/
   test -L "$link" && rm "$link"
 done
 rm -f ~/.t3/workflows/crew.ts
+```
+
+The Cooking page, a custom frontend for T3 Code's desktop app, was removed too. If you used it, clean up once by hand. First, in each desktop app that loads the page, save your drafts, because the window reloads, and choose **View > Restore Bundled Frontend** (on Windows and Linux, Alt shows the menu). Then delete every copy of the build that you put elsewhere, for example `~/t3code-cooking`.
+
+On each machine where you built the page, also delete the build folder, after the pull that removes the page. The pull leaves the build output there, and Git then lists it as untracked:
+
+```sh
+rm -rf ~/coding-rules/frontend
 ```
 
 Installing and updating need no GitHub sign-in. The skill `report-coding-rules-friction` uses `gh`, so run `gh auth login` before you use it.
@@ -130,47 +137,6 @@ It drops only the approval. The line counts only once it is on the default branc
 **Limits.** This guards against mistakes and is no security boundary: the agents run as your user with your `gh` or `glab` login, so one that ignores its instructions could merge a PR itself. For a real boundary, use branch protection on GitHub, or protected branches and required approvals on GitLab.
 
 **Not tested yet.** No real GitLab change has gone through a captain. Nor has a restart of T3 while a worker was in the middle of an edit, or while a question was open (ADR 0022).
-
-## Cooking page
-
-[`frontend/`](frontend/) adds one page, Cooking, to T3 Code's own desktop app. The page lists T3 workflow runs and T3 threads from every connected computer. It has three groups:
-
-- **Needs you**: a run with an open question, or paused until you resume it; a thread that waits for you or failed. The longest wait is first.
-- **Running**: runs and threads in progress.
-- **Recent**: runs and threads that ended in the last 24 hours.
-
-Open a row to go to that run or thread inside T3. Press `/` to filter by text. When a source fails, is off, or still loads, the page says so. Open the page from the pot icon at the bottom of the sidebar, or with **Open Cooking** in the command palette.
-
-This is an unofficial build. It is not affiliated with T3 Tools. A custom frontend runs with the desktop app's permissions: it can read your conversations and run commands on connected computers. Build it from a checkout you trust.
-
-**Build.** You need git, Python 3.9 or later, Node.js, and pnpm or npx. T3 Code names the Node.js version it is made for in its `package.json` (26.15.1 for the pinned version); Node.js 22.23.4 also builds it.
-
-```sh
-frontend/build
-```
-
-The script fetches T3 Code at the tag in `frontend/T3CODE_VERSION`, adds our files and a small patch, and writes `frontend/dist`. The tag must match the version in **About T3 Code**. For another version, give its tag: `frontend/build <tag>`.
-
-**Load it in the desktop app.** The app needs the folder on its own computer. If you built on another computer, copy the folder first, for example:
-
-```sh
-rsync -a --delete <build-computer>:coding-rules/frontend/dist/ ~/t3code-cooking/
-```
-
-Save your drafts, because the window reloads. Choose **View > Use Custom Frontend...** (on Windows and Linux, Alt shows the menu), paste the absolute path of the folder, and choose **Trust and Use**. T3 Code remembers the choice. Keep the folder at that path: without it, T3 Code opens its own frontend at the next start.
-
-**After a T3 Code update.** Run `frontend/build <new tag>`, copy the folder again, and restart T3 Code. The pinned tag in `frontend/T3CODE_VERSION` is changed with a PR, not in `~/coding-rules`. When the patch no longer fits, the script says so and keeps the old `frontend/dist`. Use T3 Code's own frontend until the patch is updated.
-
-**Go back.** Choose **View > Restore Bundled Frontend**.
-
-**Limits:**
-
-- It works in the desktop app only, not in the mobile app.
-- Workflow runs are shown only where workflows are on, in **Settings > Labs**.
-- A run that another run started is shown only when it needs you. A paused run that T3 resumes by itself is in **Running**.
-- A run shows the repository or project it is about only when its workflow names one.
-- T3 gives the page the 500 newest runs, without counting skipped ones, and older runs that wait for you. An older run that still works is not shown. When T3 leaves out runs that wait for you, the page says so.
-- The page's own text is in English in every language.
 
 ## Live quota
 
