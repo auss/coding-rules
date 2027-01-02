@@ -16,6 +16,7 @@
 - When asking the user to choose between options, list first the approval if the question asks for one, otherwise the recommended answer.
 - When interacting with Cloudflare, use the cf CLI unless the project has a Wrangler configuration file.
 - Prefer installed AXI CLIs over raw CLIs or raw file/DB dumps for token-efficient TOON output and built-in safety: `gh-axi` (GitHub), `ts-axi` (TypeScript/JS navigation and diff impact/anchor), `bun-axi` (Bun tests and scripts), `sqlite-axi` (read-only SQLite inspection), `secrets-axi` (secret keys and masked command execution), `jev-axi` (fast AI judgments, diff/log triage, prompt-injection guard), `chrome-devtools-axi` (browser inspection with `--query`), `lavish-axi` (interactive HTML review), and `quota-axi` (provider quota windows).
+- Before you use an iOS simulator or Android emulator on a machine where `simlock` is installed, lease one with it (skill `simlock`, or `simlock instructions`), use only the device you leased, and release it when you are done. Otherwise parallel sessions break each other's devices. In T3 Code, pass the leased UDID or serial to `device_open`.
 
 ## Multi-LLM default
 
