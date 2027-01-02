@@ -1424,6 +1424,13 @@ class MergeChangeGitLabTest(MergeChangeTestBase):
         self._configure_glab(mr={"detailed_merge_status": "policies_denied"})
         self.assert_refused(self.run_merge(pr=self.mr_url), "policies")
 
+    def test_gitlab_status_that_contradicts_the_rest_refused(self):
+        # The MR is open and its pipeline passes, but GitLab says otherwise.
+        for status, word in (("not_open", "not open"), ("ci_must_pass", "pipeline"), ("ci_still_running", "pipeline")):
+            with self.subTest(status=status):
+                self._configure_glab(mr={"detailed_merge_status": status})
+                self.assert_refused(self.run_merge(pr=self.mr_url), word)
+
     def test_gitlab_still_computing_then_mergeable_passes(self):
         self._configure_glab(
             detailed_merge_status_sequence=["unchecked", "checking", "preparing", "approvals_syncing", "mergeable"]
@@ -1471,6 +1478,14 @@ class MergeChangeGitLabTest(MergeChangeTestBase):
             pipelines={"100": [{"name": "unit", "status": "quarantined", "allow_failure": False, "web_url": ""}]}
         )
         self.assert_refused(self.run_merge(pr=self.mr_url), "quarantined")
+
+    def test_gitlab_job_that_runs_again_after_the_pipeline_passed_refused(self):
+        for status in ("running", "pending", "preparing", "waiting_for_resource", "waiting_for_callback"):
+            with self.subTest(status=status):
+                self._configure_glab(
+                    pipelines={"100": [{"name": "unit", "status": status, "allow_failure": False, "web_url": ""}]}
+                )
+                self.assert_refused(self.run_merge(pr=self.mr_url), "pending")
 
     def test_gitlab_job_that_an_ended_pipeline_never_started_passes(self):
         self._configure_glab(

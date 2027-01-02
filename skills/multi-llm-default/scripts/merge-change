@@ -194,9 +194,9 @@ class GitHub:
 
 
 STILL_COMPUTING = ("unchecked", "checking", "preparing", "approvals_syncing")
-# No blocker of their own: the rules for the state and the checks cover them.
-NO_BLOCKER = ("mergeable", "ci_still_running", "ci_must_pass", "not_open")
 BLOCKERS = {
+    "ci_still_running": "its pipeline still runs",
+    "ci_must_pass": "its pipeline must pass",
     "not_approved": "it needs an approval in GitLab",
     "discussions_not_resolved": "it has open discussions in GitLab",
     "draft_status": "it is a draft",
@@ -204,14 +204,16 @@ BLOCKERS = {
     "conflict": "it has conflicts with its target branch",
     "need_rebase": "its branch needs a rebase on the current target branch",
 }
-# A job in one of these has not ended.
-OPEN_JOBS = ("created", "waiting_for_resource", "waiting_for_callback", "preparing", "pending", "running", "scheduled")
+# A job in one of these works or soon will, also in a pipeline that has ended: somebody started it again.
+ACTIVE_JOBS = ("waiting_for_resource", "waiting_for_callback", "preparing", "pending", "running")
+# A job in one of these has not started. A pipeline that has ended, or waits for a person, never starts it by itself.
+WAITING_JOBS = ("created", "scheduled")
 PIPELINE_BUCKETS = {"success": "pass", "failed": "fail", "canceled": "cancel", "canceling": "cancel",
                     "manual": "manual"}
 
 
 def blocker_of(status):
-    if status in NO_BLOCKER:
+    if status == "mergeable":
         return ""
     if status in STILL_COMPUTING:
         return f"GitLab has not finished computing whether it can be merged ({status})"
@@ -219,7 +221,7 @@ def blocker_of(status):
 
 
 def job_bucket(status, optional, pipeline):
-    """The bucket of one job. A pipeline that has ended, or waits for a person, starts no other job by itself."""
+    """The bucket of one job in a pipeline whose own bucket is `pipeline`."""
     if status == "success":
         return "pass"
     if status == "skipped":
@@ -228,9 +230,11 @@ def job_bucket(status, optional, pipeline):
         return "skipping" if optional else "manual"
     if status in ("failed", "canceled", "canceling"):
         return "allowed" if optional else "fail" if status == "failed" else "cancel"
-    if status not in OPEN_JOBS:
-        return f"unknown status {status}"
-    return "pending" if pipeline == "pending" else "skipping"
+    if status in ACTIVE_JOBS:
+        return "pending"
+    if status in WAITING_JOBS:
+        return "pending" if pipeline == "pending" else "skipping"
+    return f"unknown status {status}"
 
 
 class GitLab:
