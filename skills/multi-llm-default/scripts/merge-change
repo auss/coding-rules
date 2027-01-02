@@ -8,8 +8,8 @@ is "Merge URL at commit FULL_SHA?". --thread is the T3 thread in which the user 
 $T3CODE_THREAD_ID). Only a project that opted out of the question needs neither. A URL that ends in /pull/N is a pull request on GitHub, read and merged through gh; one
 that ends in /-/merge_requests/N is a merge request on GitLab, through glab.
 
-It merges only when all of this holds, looked at in this order, and the state and the checks once more right before
-the merge:
+It merges only when all of this holds, looked at in this order. The state and the checks are looked at once more
+before the approval, which is read last, right before the merge:
   state     the PR is open, its head is the commit, it is no draft and has no conflicts, and the forge names no blocker
   checks    there is at least one check, and every check, optional ones too, passes or is skipped
   origin    the remote `origin` of this checkout is the PR's repository
@@ -208,6 +208,7 @@ BLOCKERS = {
 ACTIVE_JOBS = ("waiting_for_resource", "waiting_for_callback", "preparing", "pending", "running")
 # A job in one of these has not started. A pipeline that has ended, or waits for a person, never starts it by itself.
 WAITING_JOBS = ("created", "scheduled")
+MR_STATES = {"opened": "OPEN", "merged": "MERGED", "closed": "CLOSED", "locked": "LOCKED"}
 PIPELINE_BUCKETS = {"success": "pass", "failed": "fail", "canceled": "cancel", "canceling": "cancel",
                     "manual": "manual"}
 
@@ -229,7 +230,7 @@ def job_bucket(status, optional, pipeline):
     if status == "manual":
         return "skipping" if optional else "manual"
     if status in ("failed", "canceled", "canceling"):
-        return "allowed" if optional else "fail" if status == "failed" else "cancel"
+        return "skipping" if optional else "fail" if status == "failed" else "cancel"
     if status in ACTIVE_JOBS:
         return "pending"
     if status in WAITING_JOBS:
@@ -259,7 +260,7 @@ class GitLab:
             detailed_merge_status=str)
         problem = BLOCKERS["draft_status"] if draft else BLOCKERS["conflict"] if conflicts else blocker_of(status)
         moving = state == "locked" or (state == "opened" and status in STILL_COMPUTING)
-        return View("OPEN" if state == "opened" else state.upper(), head, moving, problem)
+        return View(MR_STATES.get(state) or f"in the unknown state {state!r}", head, moving, problem)
 
     def checks(self, commit):
         """The pipeline of the commit and its jobs. A failed child pipeline shows only in the pipeline's own status."""
@@ -328,9 +329,8 @@ def check_state(view, commit):
 def check_checks(checks):
     if not checks:
         raise refused("the PR has no checks")
-    # "allowed" is a GitLab job that did not pass and may do so (allow_failure).
     open_checks = [f"{check.name} ({check.bucket})" for check in checks
-                   if check.bucket not in ("pass", "skipping", "allowed")]
+                   if check.bucket not in ("pass", "skipping")]
     if open_checks:
         raise refused(f"these checks do not pass: {', '.join(open_checks)}")
 
@@ -472,13 +472,13 @@ def merge_change(forge, url, commit, thread, question_file, pause):
     check_checks(forge.checks(commit))
     check_origin(forge)
     repository = forge.repository()
-    default_tip = tip_of(repository.default_branch)
-    check_review(commit, default_tip)
-    if not opted_out(default_tip):
-        check_approval(url, commit, thread, question_file)
+    check_review(commit, tip_of(repository.default_branch))
     # A check may have started again, or an approval on the forge may be gone, while the rest was read.
     check_state(settled_view(forge, pause), commit)
     check_checks(forge.checks(commit))
+    # Last, because the looks above can take a minute, in which the user may answer "Hold".
+    if not opted_out(tip_of(repository.default_branch)):
+        check_approval(url, commit, thread, question_file)
     merge = forge.merge(commit, repository)
     check_merged(forge, commit, merge, pause)
     return f"merged {url} at commit {commit}"

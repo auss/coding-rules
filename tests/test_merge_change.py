@@ -18,6 +18,7 @@ OPT_OUT_LINE = "Captain-run changes merge without asking the user."
 FAKE_GH_SCRIPT = r"""#!{python}
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -124,6 +125,9 @@ def main():
             if len(seq) > 1:
                 seq.pop(0)
             save_state(state)
+            # What happens elsewhere during this look.
+            if pr.get("meanwhile"):
+                subprocess.run(pr["meanwhile"], check=True)
         else:
             pr = state["pr"]
         log_call({"argv": argv, "cmd": cmd, "url": url, "fields": fields})
@@ -908,6 +912,12 @@ class MergeChangeTestBase(unittest.TestCase):
             state["pr_views"] = pr_views
         self.gh_state.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
+    def _views_with_a_slow_last_look(self, meanwhile):
+        """The answers to the looks at a PR: ready, then not known yet while the command runs, then ready again."""
+        ready = {"state": "OPEN", "headRefOid": self.commit_sha, "isDraft": False, "mergeable": "MERGEABLE",
+                 "mergeStateStatus": "CLEAN"}
+        return [ready, {**ready, "mergeStateStatus": "UNKNOWN", "meanwhile": meanwhile}, ready]
+
     def _configure_glab(
         self,
         *,
@@ -1284,6 +1294,12 @@ class MergeChangeGitHubTest(MergeChangeTestBase):
         self._configure_gh(pr_views=[pr, {**pr, "headRefOid": self.base_sha}])
         self.assert_refused(self.run_merge(), "head of the PR")
 
+    def test_github_check_result_that_gh_does_not_document_refused(self):
+        for bucket in ("allowed", "manual", "PASS", ""):
+            with self.subTest(bucket=bucket):
+                self._configure_gh(checks=[{"name": "ci/odd", "bucket": bucket, "link": "", "state": ""}])
+                self.assert_refused(self.run_merge(), "ci/odd")
+
     def test_github_pass_and_skipping_checks_allowed(self):
         self._configure_gh(checks=[
             {"name": "ci/test", "bucket": "pass", "link": "", "state": "SUCCESS"},
@@ -1356,6 +1372,12 @@ class MergeChangeGitLabTest(MergeChangeTestBase):
     def test_gitlab_closed_mr_refused(self):
         self._configure_glab(mr={"state": "closed"})
         self.assert_refused(self.run_merge(pr=self.mr_url), "closed", "open", "state")
+
+    def test_gitlab_state_that_gitlab_does_not_document_refused(self):
+        for state in ("open", "OPENED", "merged ", "MERGED"):
+            with self.subTest(state=state):
+                self._configure_glab(mr={"state": state})
+                self.assert_refused(self.run_merge(pr=self.mr_url), "unknown state")
 
     def test_gitlab_wrong_head_commit_refused(self):
         self._configure_glab(mr={"sha": self.base_sha})
@@ -1600,6 +1622,14 @@ class MergeChangeApprovalTest(MergeChangeTestBase):
         )
         self.assert_refused(self.run_merge(), "approv", "hold")
 
+    def test_approval_hold_during_the_last_look_refused(self):
+        self._configure_t3(messages=[self._approval_message(self.pr_url, self.commit_sha),
+                                     self._approval_message(self.pr_url, self.commit_sha, answer="Hold")])
+        hold = self.t3_state.rename(self.root / "hold.json")
+        self._configure_t3(messages=[self._approval_message(self.pr_url, self.commit_sha)])
+        self._configure_gh(pr_views=self._views_with_a_slow_last_look(["cp", str(hold), str(self.t3_state)]))
+        self.assert_refused(self.run_merge(), "approv")
+
     def test_approval_later_merge_after_hold_passes(self):
         self._configure_t3(
             messages=[
@@ -1831,6 +1861,15 @@ sys.exit(code)
         self._git(["fetch", "-q", "origin", self.DEFAULT_BRANCH])
         # Now remove opt-out on origin/main without fetching locally.
         self._push_to_bare_branch(self.DEFAULT_BRANCH, {"AGENTS.md": "# Project\n"})
+        self.assert_refused(self.run_merge(), "approv")
+
+    def test_opt_out_removed_during_the_last_look_refused(self):
+        self._push_to_bare_branch(self.DEFAULT_BRANCH, {"AGENTS.md": f"# Project\n\n{OPT_OUT_LINE}\n"})
+        opted_out = self._git(["rev-parse", self.DEFAULT_BRANCH], cwd=self.bare)
+        removed = self._push_to_bare_branch(self.DEFAULT_BRANCH, {"AGENTS.md": "# Project\n"})
+        ref = ["git", "-C", str(self.bare), "update-ref", f"refs/heads/{self.DEFAULT_BRANCH}"]
+        subprocess.run([*ref, opted_out], check=True)
+        self._configure_gh(pr_views=self._views_with_a_slow_last_look([*ref, removed]))
         self.assert_refused(self.run_merge(), "approv")
 
     def test_opt_out_similar_line_refused(self):
