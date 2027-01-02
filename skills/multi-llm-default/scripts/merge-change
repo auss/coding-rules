@@ -8,8 +8,9 @@ is "Merge URL at commit FULL_SHA?". --thread is the T3 thread in which the user 
 $T3CODE_THREAD_ID). Only a project that opted out of the question needs neither. A URL that ends in /pull/N is a pull request on GitHub, read and merged through gh; one
 that ends in /-/merge_requests/N is a merge request on GitLab, through glab.
 
-It merges only when all of this holds, looked at in this order:
-  state     the PR is open, its head is the commit, it is no draft and has no conflicts, and GitLab names no blocker
+It merges only when all of this holds, looked at in this order, and the state and the checks once more right before
+the merge:
+  state     the PR is open, its head is the commit, it is no draft and has no conflicts, and the forge names no blocker
   checks    there is at least one check, and every check, optional ones too, passes or is skipped
   origin    the remote `origin` of this checkout is the PR's repository
   review    only documentation changed since the last review that review-change planned in this checkout and whose
@@ -141,14 +142,19 @@ class GitHub:
 
     def view(self):
         source = "gh pr view"
-        pr = parse(self.read("pr", "view", self.url, "--json", "state,headRefOid,isDraft,mergeable"), source)
-        state, head, draft, mergeable = fields(pr, source, state=str, headRefOid=str, isDraft=bool, mergeable=str)
+        pr = parse(self.read("pr", "view", self.url, "--json", "state,headRefOid,isDraft,mergeable,mergeStateStatus"), source)
+        state, head, draft, mergeable, status = fields(pr, source, state=str, headRefOid=str, isDraft=bool,
+                                                       mergeable=str, mergeStateStatus=str)
         if draft:
             problem = "it is a draft"
         elif mergeable == "CONFLICTING":
             problem = "it has conflicts with its base branch"
         elif mergeable != "MERGEABLE":
             problem = f"GitHub does not say that it can be merged ({mergeable})"
+        elif status == "BLOCKED":
+            # Not only an approval: also a required check that has not reported, which `gh pr checks` does not list.
+            # On a branch with a merge queue `gh pr merge` would then turn on auto-merge.
+            problem = "GitHub blocks it: a rule of the base branch is not met"
         else:
             problem = ""
         return View(state, head, state == "OPEN" and mergeable == "UNKNOWN", problem)
@@ -335,9 +341,20 @@ def check_origin(forge):
         raise refused(f"the remote origin of this checkout is not the PR's repository {forge.host}/{forge.path}")
 
 
-def fetch(ref):
-    git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin", ref)
-    return git("rev-parse", "--verify", "FETCH_HEAD^{commit}")
+def fetch(commit):
+    """Get a commit of origin that this checkout may lack."""
+    if run(["git", "cat-file", "-e", f"{commit}^{{commit}}"]).code != 0:
+        git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin", commit)
+
+
+def tip_of(branch):
+    """The commit that a branch has on origin now. Not read from FETCH_HEAD, which another fetch could replace."""
+    ref = f"refs/heads/{branch}"
+    tips = [line.split("\t")[0] for line in git("ls-remote", "origin", ref).splitlines() if line.endswith(f"\t{ref}")]
+    if len(tips) != 1 or not SHA.fullmatch(tips[0]):
+        raise failed(f"origin does not show the branch {branch}")
+    fetch(tips[0])
+    return tips[0]
 
 
 def last_review():
@@ -370,8 +387,7 @@ def code_between(before, after):
 
 
 def check_review(commit, default_tip):
-    if run(["git", "cat-file", "-e", f"{commit}^{{commit}}"]).code != 0:
-        fetch(commit)
+    fetch(commit)
     review = last_review()
     if review:
         name, tree = review
@@ -442,10 +458,13 @@ def merge_change(forge, url, commit, thread, question_file, pause):
     check_checks(forge.checks(commit))
     check_origin(forge)
     repository = forge.repository()
-    default_tip = fetch(f"refs/heads/{repository.default_branch}")
+    default_tip = tip_of(repository.default_branch)
     check_review(commit, default_tip)
     if not opted_out(default_tip):
         check_approval(url, commit, thread, question_file)
+    # A check may have started again, or an approval on the forge may be gone, while the rest was read.
+    check_state(settled_view(forge, pause), commit)
+    check_checks(forge.checks(commit))
     merge = forge.merge(commit, repository)
     check_merged(forge, commit, merge, pause)
     return f"merged {url} at commit {commit}"

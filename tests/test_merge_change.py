@@ -159,7 +159,12 @@ def main():
         if state.get("expected_pr_url") and url != state["expected_pr_url"]:
             return fail(argv, f"fake gh: unexpected PR URL {url!r}")
         log_call({"argv": argv, "cmd": cmd, "url": url, "fields": fields})
+        later = state.get("checks_later")
         checks = state.get("checks")
+        if later is not None:
+            state["checks"] = later
+            state["checks_later"] = None
+            save_state(state)
         if checks is None:
             print("no checks reported on the 'x' branch", file=sys.stderr)
             return 1
@@ -859,6 +864,7 @@ class MergeChangeTestBase(unittest.TestCase):
         pr=None,
         pr_views=None,
         checks=...,
+        checks_later=None,
         repo=None,
         merge_behavior="ok",
         fail_on=None,
@@ -892,6 +898,7 @@ class MergeChangeTestBase(unittest.TestCase):
             "expected_repo": f"{self.GITHUB_OWNER}/{self.GITHUB_REPO}",
             "pr": pr_obj,
             "checks": checks,
+            "checks_later": checks_later,
             "repo": repo_obj,
             "merge_behavior": merge_behavior,
             "fail_on": fail_on,
@@ -1245,6 +1252,22 @@ class MergeChangeGitHubTest(MergeChangeTestBase):
         self._configure_gh(checks=[{"name": "ci", "bucket": "cancel", "link": "", "state": "CANCELLED"}])
         self.assert_refused(self.run_merge(), "check", "cancel")
 
+    def test_github_check_that_starts_again_before_the_merge_refused(self):
+        self._configure_gh(checks_later=[{"name": "ci", "bucket": "pending", "link": "", "state": "PENDING"}])
+        self.assert_refused(self.run_merge(), "pending")
+
+    def test_github_blocked_by_a_branch_rule_refused(self):
+        # For example a required check that has not reported: `gh pr checks` does not list it, and with a merge queue
+        # `gh pr merge` would turn on auto-merge.
+        self._configure_gh(pr={"mergeStateStatus": "BLOCKED"})
+        self.assert_refused(self.run_merge(), "block")
+
+    def test_github_push_before_the_merge_refused(self):
+        pr = {"state": "OPEN", "headRefOid": self.commit_sha, "isDraft": False, "mergeable": "MERGEABLE",
+              "mergeStateStatus": "CLEAN"}
+        self._configure_gh(pr_views=[pr, {**pr, "headRefOid": self.base_sha}])
+        self.assert_refused(self.run_merge(), "head of the PR")
+
     def test_github_pass_and_skipping_checks_allowed(self):
         self._configure_gh(checks=[
             {"name": "ci/test", "bucket": "pass", "link": "", "state": "SUCCESS"},
@@ -1381,6 +1404,11 @@ class MergeChangeGitLabTest(MergeChangeTestBase):
         res = self.run_merge(pr=self.mr_url)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(len(self.glab_merge_calls()), 1)
+
+    def test_gitlab_approval_withdrawn_before_the_merge_refused(self):
+        # The first look reads the MR twice: for its state and for its pipeline.
+        self._configure_glab(detailed_merge_status_sequence=["mergeable", "mergeable", "not_approved"])
+        self.assert_refused(self.run_merge(pr=self.mr_url), "approv")
 
     def test_gitlab_no_pipeline_refused(self):
         self._configure_glab(mr={"head_pipeline": None})
@@ -1729,6 +1757,21 @@ class MergeChangeOptOutTest(MergeChangeTestBase):
         )
         self._record_review(self.commit_sha, name="review-20260101-130000-1")
         self._configure_gh(pr={"headRefOid": self.commit_sha})
+        self.assert_refused(self.run_merge(), "approv")
+
+    def test_opt_out_on_pr_branch_refused_when_another_fetch_runs_at_the_same_time(self):
+        self.commit_sha = self._make_feature_commit({"AGENTS.md": f"# Project\n\n{OPT_OUT_LINE}\n"})
+        self._record_review(self.commit_sha, name="review-20260101-130000-1")
+        self._configure_gh(pr={"headRefOid": self.commit_sha})
+        # A git that, right after each fetch, has fetched the PR's branch too, as another process could.
+        _make_executable(self.bin_dir / "git", f"""#!{sys.executable}
+import subprocess, sys
+code = subprocess.run([{shutil.which("git")!r}, *sys.argv[1:]]).returncode
+if "fetch" in sys.argv:
+    with open({str(self.repo / ".git/FETCH_HEAD")!r}, "w") as f:
+        f.write("{self.commit_sha}\\t\\tbranch 'feature' of origin\\n")
+sys.exit(code)
+""")
         self.assert_refused(self.run_merge(), "approv")
 
     def test_opt_out_only_in_local_checkout_refused(self):

@@ -98,7 +98,7 @@ A captain is a [T3 Code](https://github.com/pingdotgg/t3code) thread that only t
 
 The file holds the exact text of the merge question. The script merges exactly that commit, and refuses when one of these does not hold:
 
-- **State**: the PR is open, the commit is its head, and it is no draft and has no conflicts. GitLab names nothing that blocks it, such as a missing approval or an open discussion.
+- **State**: the PR is open, the commit is its head, and it is no draft and has no conflicts. GitHub or GitLab names nothing that blocks it, such as a missing approval.
 - **Checks**: the PR has at least one check, and every check, optional ones too, passes or is skipped. On GitLab, a job that may fail and an optional manual job do not block.
 - **Repository**: the remote `origin` of the checkout is the PR's repository.
 - **Review**: only documentation changed since the last finished review in that checkout: `README.md`, `GLOSSARY.md`, and `CHANGELOG.md` in any folder, and `.md` files under `docs/adr/` or `docs/research/`. A PR that changes nothing else needs no review. No option skips this: when you decide that a code change goes without a review, merge it on GitHub or GitLab yourself.
