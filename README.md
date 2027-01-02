@@ -28,8 +28,6 @@ For work that exceeds one change, the owner can use `/wayfinder`, `/to-spec`, or
 | [bin/build-factory](bin/build-factory) | Validate a factory and write its generated files, `roles.json`, `skills/multi-llm-default/SKILL.md`, and `skills/multi-llm-default/references/review.md` (the reviewer's text), or check them with `--check` |
 | [skills/multi-llm-default](skills/multi-llm-default/SKILL.md) | The generated skill, its handwritten `references/brief.md`, and its handwritten scripts: `review-change` (the review of a change), `plan-workers` (the launch plan), `launch-worker` (runs a worker's CLI non-interactively), `merge-change` (merges a [captain-run](#captain) change) |
 | [skills/report-coding-rules-friction](skills/report-coding-rules-friction/SKILL.md) | Owner-invoked skill that files friction reports into this repo's issues, for triage |
-| [skills/home-thread](skills/home-thread/SKILL.md) | Owner-invoked skill for one pinned T3 thread that starts work in any repo, this machine only |
-| [workflows/crew.ts](workflows/crew.ts) | Durable T3 workflow that takes one change from the owner's words to a merged PR, and the watcher that reports how it ended ([crew](#crew)) |
 | [frontend/](frontend/) | A T3 Code custom frontend with one more page, Cooking: workflow runs and threads in one list ([Cooking page](#cooking-page)) |
 | [scoring/](scoring/RUN.md) | The weekly re-scoring of the role table from T3 history |
 | [GLOSSARY.md](GLOSSARY.md), [docs/adr/](docs/adr) | Vocabulary and the decisions behind the design |
@@ -50,7 +48,16 @@ npx skills add mattpocock/skills --skill diagnosing-bugs --global
 
 Update this repo's files with one command, `git -C ~/coding-rules pull --ff-only`. The clone is only pulled, never edited. Re-run `link-instructions` when a pull adds a skill, and after you sign in to a CLI for the first time: it skips a CLI whose settings folder does not exist yet, and some CLIs create theirs at the first sign-in. The skills from mattpocock/skills do not update by themselves: run `npx skills update code-review grilling diagnosing-bugs -g` on each machine.
 
-Installing and updating need no GitHub sign-in. The skills `report-coding-rules-friction` and `home-thread` use `gh`, so run `gh auth login` before you use them.
+A machine that installed this repo before the workflow `crew` and the skill `home-thread` were removed still has their leftovers: a link to `home-thread` in each skill folder, and T3's copy of `crew.ts`. `link-instructions` does not remove the links of a deleted skill, so remove the leftovers once by hand. First check that `t3 workflow list` shows no unfinished run of `crew` or `crew-watch`, because a run replays `~/.t3/workflows/crew.ts` and uses the installed scripts. Then remove the links and the copy:
+
+```sh
+for link in ~/.agents/skills/home-thread ~/.claude/skills/home-thread ~/.gemini/config/skills/home-thread; do
+  test -L "$link" && rm "$link"
+done
+rm -f ~/.t3/workflows/crew.ts
+```
+
+Installing and updating need no GitHub sign-in. The skill `report-coding-rules-friction` uses `gh`, so run `gh auth login` before you use it.
 
 Do not install this repo's skills with `npx skills`: it would put copies where the links go. On a machine that still has such copies, `link-instructions` refuses to replace them. Check that they hold no edits of your own, remove them once with `npx skills remove multi-llm-default report-coding-rules-friction -g`, and re-run it.
 
@@ -114,36 +121,9 @@ Captain-run changes merge without asking the user.
 
 It drops only the approval. The line counts only once it is on the default branch of `origin`, so a PR cannot opt itself out. A project whose AGENTS.md says that the user merges keeps that rule.
 
-**Limits.** This guards against mistakes and is no security boundary: the agents run as your user with your `gh` or `glab` login, so one that ignores its instructions could merge a PR itself. For a real boundary, use branch protection on GitHub, or protected branches and required approvals on GitLab. [crew](#crew) stays until a restart with a worker in the middle of an edit and a GitLab change have been tested with a captain.
+**Limits.** This guards against mistakes and is no security boundary: the agents run as your user with your `gh` or `glab` login, so one that ignores its instructions could merge a PR itself. For a real boundary, use branch protection on GitHub, or protected branches and required approvals on GitLab.
 
-## crew
-
-`crew` is a durable [T3 Code](https://github.com/pingdotgg/t3code) workflow for one change to a GitHub or GitLab repository: Spec, launch plan, tests, implementation, check, cross-family review, PR, and merge. It uses the scripts of `multi-llm-default`, works in its own git worktree, and asks every question in the thread that started it, not on T3's Workflows page.
-
-To install it:
-
-1. Turn on workflows in T3: Settings → Labs → Workflows.
-2. Copy the file. T3 loads it by itself:
-
-   ```sh
-   mkdir -p ~/.t3/workflows && cp ~/coding-rules/workflows/crew.ts ~/.t3/workflows/
-   ```
-
-3. Pin a thread in T3's "No project" space and run `/home-thread` in it once. From then on, write your requests there. The questions of `crew` appear there too.
-
-Copy it again after a pull that changes it, but only when `t3 workflow list` shows no unfinished run of `crew` or `crew-watch`: a run replays the file from the top, so a changed file can break it. That is also why it is a copy and not a link.
-
-**Questions.** While a question is open, a message that you type in the thread counts as its answer. A merge question has the options Merge, Send back and Hold. Any other text sends the change back with that text as the reason. Hold, or no answer, leaves the PR open. `crew` also asks when the review still has open findings after two rounds of fixes (Fix again, Open the PR anyway, Stop) and when the checks of the PR fail or do not finish (Fix the checks, Look again, Leave the PR open). Text that you type there goes to the implementer as instructions.
-
-**Current base.** Before each check and review, `crew` merges the current default branch into its own branch when that has moved. The implementer resolves conflicts. It never force-pushes. When the default branch moves while a merge question is open, the check does not run again: GitHub's own rule "Require branches to be up to date" covers that. A GitLab project that merges by fast-forward refuses such a merge; `crew` then brings the default branch in, checks and reviews again, and asks again.
-
-**How you learn that a run ended.** Each run starts a small second workflow, `crew-watch`. It posts a notice in the same thread when the run has ended (merged or not, why, and the PR) and when the run is paused and needs you. It says nothing about ordinary progress, or about a pause that T3 ends by itself. It looks every few minutes and waits while a question is open in the thread, so a notice can come later than the event. If the watcher cannot start, the change goes on and the launch plan says so. If it gives up, it says that in the thread.
-
-**What a merge question stands for.** The check and the review have seen the commit it names. When somebody else pushes to the PR, `crew` takes that commit over, checks and reviews it, and then asks. When the branch was rewritten, it stops and leaves the PR open. A launch plan without a review counts only while nothing but documentation (`.md`, `.txt`) changes.
-
-**Merging.** `crew` merges only when T3 has recorded your own answer `Merge`, from the web or mobile app, to the question that names the PR and its commit, while that commit is still the head and every check of the PR, optional ones too, passes or is skipped. A PR without any checks is never merged. This is a convention that guards against mistakes, not a security boundary: the agents run as your user with your `gh` or `glab` login, so one that ignores its instructions could merge a PR itself. For a real boundary, use branch protection on GitHub, or protected branches and required approvals on GitLab.
-
-**GitLab.** `crew` looks at the URL of the remote `origin`: a host with "github" in its name is used through `gh`, any other host through `glab`, also a self-hosted one. Sign in once with `glab auth login --hostname <host>`. "PR" then means a merge request (MR) in the project of `origin`; a fork gets it in the fork. The checks are the pipeline of the MR and its jobs. A job that failed but may fail (`allow_failure`) does not block, and the merge question names it. Optional manual jobs do not block; a manual job that the pipeline waits for does. A project with merged results pipelines is not supported: its pipelines run on another commit than the one the merge question names. `crew` never approves an MR. When GitLab still needs an approval or an answered discussion, the merge question says so, and the MR stays open.
+**Not tested yet.** No real GitLab change has gone through a captain. Nor has a restart of T3 while a worker was in the middle of an edit, or while a question was open (ADR 0022).
 
 ## Cooking page
 
@@ -182,7 +162,7 @@ Save your drafts, because the window reloads. Choose **View > Use Custom Fronten
 - It works in the desktop app only, not in the mobile app.
 - Workflow runs are shown only where workflows are on, in **Settings > Labs**.
 - A run that another run started is shown only when it needs you. A paused run that T3 resumes by itself is in **Running**.
-- A run shows the repository or project it is about only when its workflow names one. `crew` has the name of the project's folder in its title.
+- A run shows the repository or project it is about only when its workflow names one.
 - T3 gives the page the 500 newest runs, without counting skipped ones, and older runs that wait for you. An older run that still works is not shown. When T3 leaves out runs that wait for you, the page says so.
 - The page's own text is in English in every language.
 
