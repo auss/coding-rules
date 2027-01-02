@@ -25,7 +25,7 @@ Exit codes:
   0  merged, or it was already merged at this commit
   2  usage error, or a command failed or its output could not be read
   3  refused: nothing was merged
-  4  the forge accepted the merge but has not finished it
+  4  the forge accepted the merge, now or in an earlier run, but has not finished it
 Every exit other than 0 prints the reason on stderr.
 
 While the forge still computes whether the PR can be merged, it looks again, 20 times at most, every
@@ -129,6 +129,16 @@ def fields(data, source, **types):
 
 # The two forges
 
+# GitHub's mergeStateStatus. UNSTABLE only says that an optional check does not pass, which the rule for checks covers.
+GITHUB_CLEAR = ("CLEAN", "HAS_HOOKS", "UNSTABLE")
+GITHUB_BLOCKERS = {
+    # Not only an approval: also a required check that has not reported, which `gh pr checks` does not list. On a branch
+    # with a merge queue `gh pr merge` would then turn on auto-merge.
+    "BLOCKED": "GitHub blocks it: a rule of the base branch is not met",
+    "BEHIND": "its branch is behind the base branch, which must be merged in first",
+}
+
+
 class GitHub:
     name = "GitHub"
 
@@ -151,13 +161,11 @@ class GitHub:
             problem = "it has conflicts with its base branch"
         elif mergeable != "MERGEABLE":
             problem = f"GitHub does not say that it can be merged ({mergeable})"
-        elif status == "BLOCKED":
-            # Not only an approval: also a required check that has not reported, which `gh pr checks` does not list.
-            # On a branch with a merge queue `gh pr merge` would then turn on auto-merge.
-            problem = "GitHub blocks it: a rule of the base branch is not met"
+        elif status not in GITHUB_CLEAR:
+            problem = GITHUB_BLOCKERS.get(status) or f"GitHub does not say that no rule blocks it ({status})"
         else:
             problem = ""
-        return View(state, head, state == "OPEN" and mergeable == "UNKNOWN", problem)
+        return View(state, head, state == "OPEN" and "UNKNOWN" in (mergeable, status), problem)
 
     def checks(self, commit):
         source = "gh pr checks"
@@ -303,6 +311,8 @@ def settled_view(forge, pause):
 
 
 def check_state(view, commit):
+    if view.state == "LOCKED" and view.head == commit:
+        raise Stop(4, "the PR is being merged at this commit already, run this again later")
     if view.state != "OPEN":
         raise refused(f"the PR is not open: it is {view.state.lower()} at commit {view.head}")
     if view.head != commit:

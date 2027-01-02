@@ -1262,6 +1262,22 @@ class MergeChangeGitHubTest(MergeChangeTestBase):
         self._configure_gh(pr={"mergeStateStatus": "BLOCKED"})
         self.assert_refused(self.run_merge(), "block")
 
+    def test_github_merge_state_that_is_no_clear_yes_refused(self):
+        for status, word in (("UNKNOWN", "unknown"), ("BEHIND", "behind"), ("SOMETHING_NEW", "something_new")):
+            with self.subTest(status=status):
+                self._configure_gh(pr={"mergeStateStatus": status})
+                self.assert_refused(self.run_merge(), word)
+
+    def test_github_merge_state_unknown_at_first_then_clean_passes(self):
+        pr = {"state": "OPEN", "headRefOid": self.commit_sha, "isDraft": False, "mergeable": "MERGEABLE"}
+        merged = {**pr, "state": "MERGED", "mergeable": "UNKNOWN", "mergeStateStatus": "UNKNOWN"}
+        # The looks: twice before the other rules, once right before the merge, once after it.
+        self._configure_gh(pr_views=[{**pr, "mergeStateStatus": "UNKNOWN"}, {**pr, "mergeStateStatus": "CLEAN"},
+                                     {**pr, "mergeStateStatus": "HAS_HOOKS"}, merged])
+        res = self.run_merge()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(self.gh_merge_calls()), 1)
+
     def test_github_push_before_the_merge_refused(self):
         pr = {"state": "OPEN", "headRefOid": self.commit_sha, "isDraft": False, "mergeable": "MERGEABLE",
               "mergeStateStatus": "CLEAN"}
@@ -1359,6 +1375,17 @@ class MergeChangeGitLabTest(MergeChangeTestBase):
         self.assertEqual(res.returncode, 4, res.stderr)
         self.assertTrue(res.stderr.strip())
         self.assertEqual(len(self.glab_merge_calls()), 1)
+
+    def test_gitlab_still_merging_from_an_earlier_run_exits_4_without_merge_call(self):
+        self._configure_glab(mr={"state": "locked"})
+        res = self.run_merge(pr=self.mr_url)
+        self.assertEqual(res.returncode, 4, res.stderr)
+        self.assertTrue(res.stderr.strip())
+        self.assertEqual(self.glab_merge_calls(), [])
+
+    def test_gitlab_merging_another_commit_refused(self):
+        self._configure_glab(mr={"state": "locked", "sha": self.base_sha})
+        self.assert_refused(self.run_merge(pr=self.mr_url), "commit")
 
     def test_gitlab_merge_call_fails_while_open_exits_3(self):
         self._configure_glab(merge_behavior="fail_open")
@@ -1763,6 +1790,9 @@ class MergeChangeOptOutTest(MergeChangeTestBase):
         self.commit_sha = self._make_feature_commit({"AGENTS.md": f"# Project\n\n{OPT_OUT_LINE}\n"})
         self._record_review(self.commit_sha, name="review-20260101-130000-1")
         self._configure_gh(pr={"headRefOid": self.commit_sha})
+        # The default branch has moved on, so that it must be fetched.
+        self._push_to_bare_branch(self.DEFAULT_BRANCH, {"other.py": "o = 1\n"})
+        fetched = self.root / "fetched"
         # A git that, right after each fetch, has fetched the PR's branch too, as another process could.
         _make_executable(self.bin_dir / "git", f"""#!{sys.executable}
 import subprocess, sys
@@ -1770,9 +1800,11 @@ code = subprocess.run([{shutil.which("git")!r}, *sys.argv[1:]]).returncode
 if "fetch" in sys.argv:
     with open({str(self.repo / ".git/FETCH_HEAD")!r}, "w") as f:
         f.write("{self.commit_sha}\\t\\tbranch 'feature' of origin\\n")
+    open({str(fetched)!r}, "w").close()
 sys.exit(code)
 """)
         self.assert_refused(self.run_merge(), "approv")
+        self.assertTrue(fetched.exists(), "the default branch was not fetched")
 
     def test_opt_out_only_in_local_checkout_refused(self):
         (self.repo / "AGENTS.md").write_text(f"# Project\n\n{OPT_OUT_LINE}\n", encoding="utf-8")
