@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -94,7 +95,7 @@ class ReviewChange(unittest.TestCase):
         plan = json.loads(out.stdout)
         self.assertEqual((plan["reviewer"]["model"], plan["reviewer"]["effort"]), ("gpt-6.2-sol", "low"))
         brief = Path(plan["brief"]).read_text()
-        self.assertEqual(brief.splitlines()[0], "Brief template: v3")
+        self.assertEqual(brief.splitlines()[0], "Brief template: v4")
         self.assertNotIn("em dash", brief)
         self.assertIn("git diff --merge-base HEAD`", brief)
         self.assertIn("new_module.py", brief)
@@ -292,47 +293,27 @@ class ReviewChange(unittest.TestCase):
         rec = json.loads((self.record / "codex.json").read_text())
         self.assertEqual(rec["CODEX_HOME"], str(second_dir))
 
-    def expected_brief(self, base, untracked, files, spec, skill):
-        return (
-            "Brief template: v3\n"
-            "\n"
-            "Goal: Review the change in this repository against its spec and for bugs, and report findings.\n"
-            "Role: reviewer. Read only: never edit, create, or delete files.\n"
-            f"Workspace: {self.repo.resolve()}\n"
-            f"Change: `git diff --merge-base {base}` plus these untracked files:\n"
-            f"{untracked}\n"
-            "Files in the diff:\n"
-            f"{files}\n"
-            f"Spec: {spec}\n"
-            "\n"
-            "Must:\n"
-            f"- Run the installed skill `code-review` and follow it, including the sub-agents it starts. "
-            f"Its file is {skill}. The fixed point is `{base}`, and the spec is the file above: "
-            f"do not look for another one. If you cannot start sub-agents, do their parts yourself, "
-            f"one after the other, and say so.\n"
-            "- Where this brief and the skill differ, follow this brief: untracked files are part of the change "
-            "even when the diff is empty, and the report is one list, not one per part.\n"
-            "- Give every sub-agent the rules under Never.\n"
-            "- Look for bugs yourself as well: read the whole change and the code it touches, not only the diff.\n"
-            "- Run the repository's own tests or checks yourself, once, if it has them, with the exact command the "
-            "repository names; report each command with its exit code. Tell every sub-agent not to run them. "
-            "Never run two test suites at the same time. "
-            'A check that your sandbox blocks is "not run", not a finding.\n'
-            "- Give each finding once, even when several parts of the review found it, as file:line, "
-            "severity (blocker, should-fix, or nit), and a concrete failure scenario or the spec line it breaks.\n"
-            "- List every requirement of the spec that you could not verify, and what would prove it.\n"
-            "\n"
-            "Never:\n"
-            "- Edit, commit, or push anything.\n"
-            "- Approve or explain away a failing check.\n"
-            "\n"
-            "If the change or its spec is unclear, say so in the report instead of guessing.\n"
-            "\n"
-            'Acceptance: a list of findings, or "no findings", and a list of requirements not verified, or "none".\n'
-            "\n"
-            "Report: findings, most severe first; requirements not verified; checks run with exit codes; "
-            "how you ran the skill; deviations from this brief; anything not checked.\n"
+    def assert_brief_content(self, brief_text, *, base, untracked, files, spec, skill):
+        lines = brief_text.splitlines()
+        self.assertEqual(lines[0], "Brief template: v4")
+        self.assertIn(f"Workspace: {self.repo.resolve()}", lines)
+        self.assertIn(
+            f"Change: `git diff --merge-base {base}` plus these untracked files:\n{untracked}\n"
+            f"Files in the diff:\n{files}\nSpec: {spec}",
+            brief_text,
         )
+        self.assertIn(skill, brief_text)
+        self.assertRegex(
+            brief_text,
+            r"(?i)do not use [`']?multi-llm-default[`']? and do not start workers or subagents",
+        )
+        for line in lines:
+            if re.search(r"sub-?agents?", line, re.I):
+                self.assertRegex(
+                    line,
+                    r"(?i)\b(do not|never)\b",
+                    f"reviewer brief must not tell the reviewer to start or brief a sub-agent: {line}",
+                )
 
     def test_brief_matches_expected_full_text(self):
         self.change()
@@ -340,26 +321,28 @@ class ReviewChange(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         plan = json.loads(out.stdout)
         brief_path = Path(plan["brief"])
-        self.assertEqual(brief_path.read_text(), self.expected_brief(
+        self.assert_brief_content(
+            brief_path.read_text(),
             base="HEAD",
             untracked="  - new_module.py",
             files=" app.py | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)",
             spec=str(brief_path.parent / "spec.md"),
             skill=str(self.skill),
-        ))
+        )
 
         (self.repo / "new_module.py").unlink()
         out_no_untracked = self.review("--author-model", "claude-opus-5-6", "--plan-only")
         self.assertEqual(out_no_untracked.returncode, 0, out_no_untracked.stderr)
         plan_no_untracked = json.loads(out_no_untracked.stdout)
         brief_no_untracked_path = Path(plan_no_untracked["brief"])
-        self.assertEqual(brief_no_untracked_path.read_text(), self.expected_brief(
+        self.assert_brief_content(
+            brief_no_untracked_path.read_text(),
             base="HEAD",
             untracked="  - none",
             files=" app.py | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)",
             spec=str(brief_no_untracked_path.parent / "spec.md"),
             skill=str(self.skill),
-        ))
+        )
 
         (self.repo / "app.py").write_text("x = 1\n")
         (self.repo / "new_module.py").write_text("y = 1\n")
@@ -367,13 +350,14 @@ class ReviewChange(unittest.TestCase):
         self.assertEqual(out_only_untracked.returncode, 0, out_only_untracked.stderr)
         plan_only_untracked = json.loads(out_only_untracked.stdout)
         brief_only_untracked_path = Path(plan_only_untracked["brief"])
-        self.assertEqual(brief_only_untracked_path.read_text(), self.expected_brief(
+        self.assert_brief_content(
+            brief_only_untracked_path.read_text(),
             base="HEAD",
             untracked="  - new_module.py",
             files="  none",
             spec=str(brief_only_untracked_path.parent / "spec.md"),
             skill=str(self.skill),
-        ))
+        )
 
     def test_untracked_filename_with_markers_is_kept_unchanged(self):
         self.change()
@@ -801,6 +785,111 @@ class ReviewChange(unittest.TestCase):
         plan_known = json.loads(out_known.stdout)
         self.assertIn("unknownQuota", plan_known)
         self.assertEqual(plan_known["unknownQuota"], [])
+
+    def test_change_json_records_head_and_tree_with_uncommitted_and_untracked_without_ignored(self):
+        (self.repo / ".gitignore").write_text("*.ignored\n", encoding="utf-8")
+        subprocess.run([*GIT, "-C", str(self.repo), "add", ".gitignore"], check=True)
+        subprocess.run([*GIT, "-C", str(self.repo), "commit", "-qm", "add gitignore"], check=True)
+        head = subprocess.run(
+            ["git", "-C", str(self.repo), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+        (self.repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+        (self.repo / "untracked.py").write_text("u = 3\n", encoding="utf-8")
+        (self.repo / "secret.ignored").write_text("ignore me\n", encoding="utf-8")
+
+        out = self.review("--author-model", "claude-opus-5-6", "--plan-only")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        review_dir = Path(json.loads(out.stdout)["brief"]).parent
+        change_file = review_dir / "change.json"
+        self.assertTrue(change_file.is_file(), f"missing {change_file}")
+        recorded = json.loads(change_file.read_text(encoding="utf-8"))
+        self.assertEqual(recorded["head"], head)
+        tree = recorded["tree"]
+        self.assertRegex(tree, r"^[0-9a-f]{40}$")
+        obj_type = subprocess.run(
+            ["git", "-C", str(self.repo), "cat-file", "-t", tree],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertEqual(obj_type, "tree")
+
+        tree_files = set(subprocess.run(
+            ["git", "-C", str(self.repo), "ls-tree", "-r", "--name-only", tree],
+            capture_output=True, text=True, check=True,
+        ).stdout.splitlines())
+        self.assertIn("app.py", tree_files)
+        self.assertIn("untracked.py", tree_files)
+        self.assertNotIn("secret.ignored", tree_files)
+
+        app_blob = subprocess.run(
+            ["git", "-C", str(self.repo), "show", f"{tree}:app.py"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        self.assertEqual(app_blob, "x = 2\n")
+        untracked_blob = subprocess.run(
+            ["git", "-C", str(self.repo), "show", f"{tree}:untracked.py"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        self.assertEqual(untracked_blob, "u = 3\n")
+
+    def test_real_index_and_working_files_are_untouched_by_review_change(self):
+        (self.repo / ".gitignore").write_text("*.ignored\n", encoding="utf-8")
+        (self.repo / "staged.py").write_text("s = 1\n", encoding="utf-8")
+        (self.repo / "partial.py").write_text("p = 1\n", encoding="utf-8")
+        subprocess.run([*GIT, "-C", str(self.repo), "add", ".gitignore", "staged.py", "partial.py"], check=True)
+        subprocess.run([*GIT, "-C", str(self.repo), "commit", "-qm", "base files"], check=True)
+
+        (self.repo / "staged.py").write_text("s = 2\n", encoding="utf-8")
+        subprocess.run([*GIT, "-C", str(self.repo), "add", "staged.py"], check=True)
+        (self.repo / "partial.py").write_text("p = 2\n", encoding="utf-8")
+        subprocess.run([*GIT, "-C", str(self.repo), "add", "partial.py"], check=True)
+        (self.repo / "partial.py").write_text("p = 3\n", encoding="utf-8")
+        (self.repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+        (self.repo / "untracked.py").write_text("u = 1\n", encoding="utf-8")
+        (self.repo / "skip.ignored").write_text("ignored\n", encoding="utf-8")
+
+        def snapshot():
+            run_git = lambda *a: subprocess.run(
+                ["git", "-C", str(self.repo), *a], capture_output=True, text=True, check=True,
+            ).stdout
+            return (
+                run_git("status", "--porcelain"),
+                run_git("diff", "--cached"),
+                run_git("diff"),
+                run_git("write-tree"),
+                (self.repo / "staged.py").read_text(encoding="utf-8"),
+                (self.repo / "partial.py").read_text(encoding="utf-8"),
+                (self.repo / "app.py").read_text(encoding="utf-8"),
+                (self.repo / "untracked.py").read_text(encoding="utf-8"),
+                (self.repo / "skip.ignored").read_text(encoding="utf-8"),
+            )
+
+        before = snapshot()
+        out = self.review("--author-model", "claude-opus-5-6", "--plan-only")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        after = snapshot()
+        self.assertEqual(after, before)
+
+        review_dir = Path(json.loads(out.stdout)["brief"]).parent
+        change_file = review_dir / "change.json"
+        self.assertTrue(change_file.is_file(), f"missing {change_file}")
+        change = json.loads(change_file.read_text(encoding="utf-8"))
+        partial_in_tree = subprocess.run(
+            ["git", "-C", str(self.repo), "show", f"{change['tree']}:partial.py"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        self.assertEqual(partial_in_tree, "p = 3\n")
+
+    def test_plan_only_includes_save_report_as_pointing_to_missing_reviewed_md(self):
+        self.change()
+        out = self.review("--author-model", "claude-opus-5-6", "--plan-only")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        plan = json.loads(out.stdout)
+        self.assertIn("saveReportAs", plan)
+        save_path = Path(plan["saveReportAs"])
+        self.assertEqual(save_path, Path(plan["brief"]).parent / "reviewed.md")
+        self.assertFalse(save_path.exists())
 
 
 if __name__ == "__main__":

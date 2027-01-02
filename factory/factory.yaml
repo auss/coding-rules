@@ -148,10 +148,17 @@ blueprint:
       description: Integrate the work, fix what is wrong, and run the repository's checks.
       worker: orchestrator
       prompt: {file: stages/check.md}
+      gates:
+        fix_rounds:
+          when: The review after the second round of review fixes still needs a code change.
+          prompt: Show the owner the open findings and what the two rounds changed, and ask how to go on.
+          outputs: one more round of fixes, deliver with the findings reported as open, or stop.
       to:
-        - {stage: review, when: "The change needs a review and has not had one, or a fix since the last review was substantial."}
+        - {stage: end, when: fix_rounds is stop.}
+        - {stage: deliver, when: fix_rounds is deliver with the findings reported as open.}
+        - {stage: review, when: "The change needs a review and has not had one, or code changed since the last review."}
         - {stage: review, when: "The change was planned without a review, grew to touch code, and has not had a review."}
-        - {stage: deliver, when: "No review is needed, or its findings are fixed, no fix was substantial, and each requirement it could not verify is proven or reported as open."}
+        - {stage: deliver, when: "No review is needed, or its findings are settled, no code changed since the last review, and each requirement it could not verify is proven or reported as open."}
     review:
       description: Review the finished change against its spec and for bugs, with a model from a family that wrote none of it.
       worker: reviewer
@@ -174,4 +181,10 @@ blueprint:
           when: The project's AGENTS.md says the owner merges.
           prompt: Tell the owner that the PR is ready to merge.
           outputs: merged, or what to change first.
-      to: end
+        captain_merge:
+          when: "The change is captain-run, its PR is green and mergeable, and the project neither opted out of the question nor says that the owner merges."
+          prompt: Ask the merge question as described above.
+          outputs: Merge, Hold, or what to change first.
+      to:
+        - {stage: check, when: "Code must change, or changed since the last review."}
+        - {stage: end, when: "The PR is merged, or the owner left it open."}

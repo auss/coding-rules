@@ -14,7 +14,8 @@ current directory when its path is relative.
 Run it from inside the repository. The change is `git diff --merge-base BASE` (default HEAD, the
 uncommitted work) plus untracked files, as the skill code-review reads it. The brief is references/review.md next to this script's folder, with the change filled in.
 The spec is copied byte for byte next to the brief as spec.md (.git/multi-llm/review-*/); the brief gets only
-its path, never its text. The reviewer runs the installed skill code-review, whose file is
+its path, never its text. change.json there records the reviewed commit (head) and files (tree) for merge-change.
+The reviewer runs the installed skill code-review, whose file is
 ~/.agents/skills/code-review/SKILL.md. Its version, the first 12 hex characters of the file's sha256, is printed
 right after the "Review by" line.
 A lone reviewer needs no approval. Exit codes:
@@ -31,8 +32,9 @@ A lone reviewer needs no approval. Exit codes:
 The reviewer starts on a login of its provider's account pool that plan-workers chose. --exclude-account takes that
 login's account, <provider>-main for the main login, or the pool's name, e.g. codex-pool, to skip the whole provider.
 With --plan-only nothing starts: it prints JSON with the reviewer, reviewerFallback (from the plan),
-the brief file, the skill (name, path and version), unknownQuota and notes, for harnesses such as T3 Code
-that start the reviewer with their own tool.
+the brief file, the skill (name, path and version), unknownQuota, notes and saveReportAs, for harnesses such as
+T3 Code that start the reviewer with their own tool. Save the finished reviewer's report, verbatim, as the file that
+saveReportAs names: without it, merge-change does not count the review.
 Text output prints the reviewer's unknown-quota block before the notes.
 """
 import argparse
@@ -40,8 +42,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -54,8 +58,21 @@ TEMPLATE = SCRIPTS.parent / "references/review.md"
 MARKER = re.compile(r"\{\{[^{}]*\}\}")
 
 
-def git(root, *args):
-    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=True).stdout
+def git(root, *args, **env):
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=True,
+                          env={**os.environ, **env}).stdout
+
+
+def reviewed_change(root, git_dir):
+    """The commit of HEAD and the git tree of the working files, uncommitted and untracked ones included."""
+    with tempfile.TemporaryDirectory() as folder:
+        # A copy of the index, so that the real one stays as it is.
+        index = Path(folder) / "index"
+        if (git_dir / "index").exists():
+            shutil.copyfile(git_dir / "index", index)
+        git(root, "add", "--all", GIT_INDEX_FILE=str(index))
+        tree = git(root, "write-tree", GIT_INDEX_FILE=str(index)).strip()
+    return {"head": git(root, "rev-parse", "HEAD").strip(), "tree": tree}
 
 
 def template():
@@ -177,7 +194,8 @@ def main():
 
     # The process id keeps reviews planned in the same second apart.
     name = f"{time.strftime('review-%Y%m%d-%H%M%S')}-{os.getpid()}"
-    out = Path(git(root, "rev-parse", "--absolute-git-dir").strip()) / "multi-llm" / name
+    git_dir = Path(git(root, "rev-parse", "--absolute-git-dir").strip())
+    out = git_dir / "multi-llm" / name
     spec_file = out / "spec.md"
     try:
         text = brief(root, args.base, stat, untracked, spec_file, skill_path)
@@ -212,12 +230,19 @@ def main():
         print("\n".join([f"review-change: no reviewer started; ask the owner before using {reviewer['model']}.", *details]))
         return 3
 
+    try:
+        change = reviewed_change(root, git_dir)
+    except subprocess.CalledProcessError as e:
+        print(f"review-change: cannot record the files under review: {e.stderr.strip()}", file=sys.stderr)
+        return 2
     out.mkdir(parents=True, exist_ok=True)
+    (out / "change.json").write_text(json.dumps(change))
     spec_file.write_bytes(spec_bytes)
     brief_file = out / "brief.md"
     brief_file.write_text(text)
     if args.plan_only:
-        print(json.dumps({"reviewer": reviewer, "brief": str(brief_file), "notes": notes,
+        print(json.dumps({"reviewer": reviewer, "brief": str(brief_file),
+                          "saveReportAs": str(out / "reviewed.md"), "notes": notes,
                           "skill": {"name": "code-review", "path": str(skill_path), "version": version},
                           "reviewerFallback": plan["reviewerFallback"], "unknownQuota": unknown}, indent=2))
         return 0
