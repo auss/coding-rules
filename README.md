@@ -21,12 +21,12 @@ For work that exceeds one change, the owner can use `/wayfinder`, `/to-spec`, or
 
 | Path | What it is |
 | --- | --- |
-| [instructions/AGENTS.md](instructions/AGENTS.md) | Global instructions every harness loads, including the Multi-LLM default rule |
+| [instructions/AGENTS.md](instructions/AGENTS.md) | Global instructions every harness loads, including the Multi-LLM default rule and the rules for captain threads |
 | [hooks/](hooks/) | Global commit message checks and pass-through hooks for repository hooks |
 | [roles.json](roles.json) | The role table generated from `factory/`: candidates per role, the tier, review, and tests rules Jev applies, effort caps, excluded families, worker limit, and the quota names and limits of each provider |
 | [factory/](factory/), [schemas/](schemas/) | The roles, candidates, limits, and workflow in Open Factory Spec format, plus the workflow text, with their validation schemas |
 | [bin/build-factory](bin/build-factory) | Validate a factory and write its generated files, `roles.json`, `skills/multi-llm-default/SKILL.md`, and `skills/multi-llm-default/references/review.md` (the reviewer's text), or check them with `--check` |
-| [skills/multi-llm-default](skills/multi-llm-default/SKILL.md) | The generated skill, its handwritten `references/brief.md`, and its handwritten scripts: `review-change` (the review of a change), `plan-workers` (the launch plan), `launch-worker` (runs a worker's CLI non-interactively) |
+| [skills/multi-llm-default](skills/multi-llm-default/SKILL.md) | The generated skill, its handwritten `references/brief.md`, and its handwritten scripts: `review-change` (the review of a change), `plan-workers` (the launch plan), `launch-worker` (runs a worker's CLI non-interactively), `merge-change` (merges a [captain-run](#captain) change) |
 | [skills/report-coding-rules-friction](skills/report-coding-rules-friction/SKILL.md) | Owner-invoked skill that files friction reports into this repo's issues, for triage |
 | [skills/home-thread](skills/home-thread/SKILL.md) | Owner-invoked skill for one pinned T3 thread that starts work in any repo, this machine only |
 | [workflows/crew.ts](workflows/crew.ts) | Durable T3 workflow that takes one change from the owner's words to a merged PR, and the watcher that reports how it ended ([crew](#crew)) |
@@ -83,6 +83,38 @@ Steps for the agent:
 4. **Jev key.** If `~/.config/coding-rules/env` does not exist, create it with the command in [Install](#install); on an existing file that command would erase the key. Get the key through the harness's secret prompt and write it to that file as `TYPESAFE_API_KEY=<key>` without printing it. Without a secret prompt, ask the owner to run `${EDITOR:-nano} ~/.config/coding-rules/env` and add that line. Never ask for the key in chat or print the file. Done when the owner says the key is set or chooses to go without it.
 5. **Test.** In `~/coding-rules`, run `~/.agents/skills/multi-llm-default/scripts/plan-workers scout`. Done when it exits 0 and prints a launch plan. It starts no worker.
 6. **Report.** Tell the owner what was linked and skipped, and to restart open agent sessions so that they load the instructions. If a CLI is still to be installed or signed in to for the first time, `link-instructions` must run again after that.
+
+## Captain
+
+A captain is a [T3 Code](https://github.com/pingdotgg/t3code) thread that only talks with you and delegates; it has no shell. It starts one child thread in its own git worktree for each change. That child is the Orchestrator and follows `multi-llm-default`: Spec, launch plan, workers, gate, review, and PR. Such a change is captain-run ([ADR 0021](docs/adr/0021-captain-run-changes-merge-through-a-script.md)).
+
+**Setup.** [Install](#install) this repo on the machine where T3 runs, so that the captain and its children load the global instructions. The child needs `git`, `t3`, and a signed-in `gh` or `glab` on its `PATH`. Then start a captain thread in T3 and write your requests there. There is nothing else to configure. Answer the launch plan and the merge question yourself, in T3's web or mobile app: the captain may not answer them for you.
+
+**Merging.** A captain-run change is merged only by the script `merge-change`, run by the child:
+
+```sh
+~/.agents/skills/multi-llm-default/scripts/merge-change --pr <PR URL> --commit <full sha> --question <file>
+```
+
+The file holds the exact text of the merge question. The script merges exactly that commit, and refuses when one of these does not hold:
+
+- **State**: the PR is open, the commit is its head, and it is no draft and has no conflicts. GitHub or GitLab names nothing that blocks it, such as a missing approval.
+- **Checks**: the PR has at least one check, and every check, optional ones too, passes or is skipped. On GitLab, a job that may fail and an optional manual job do not block.
+- **Repository**: the remote `origin` of the checkout is the PR's repository.
+- **Review**: only documentation changed since the last finished review in that checkout: `README.md`, `GLOSSARY.md`, and `CHANGELOG.md` in any folder, and `.md` files under `docs/adr/` or `docs/research/`. A PR that changes nothing else needs no review. No option skips this: when you decide that a code change goes without a review, merge it on GitHub or GitLab yourself.
+- **Approval**: T3 recorded your own answer `Merge`, from the web or mobile app, to the question that names the PR and the commit. A newer `Hold`, other text, a message that only quotes the question, or an answer by an agent is no approval.
+
+Exit 0 means merged, 2 that something failed, 3 refused, and 4 that GitHub or GitLab accepted the merge but has not finished it. `merge-change --help` has the details.
+
+**Opt-out.** To let captain-run changes of a project merge without the question, put this exact line in the AGENTS.md at its root, on the default branch:
+
+```text
+Captain-run changes merge without asking the user.
+```
+
+It drops only the approval. The line counts only once it is on the default branch of `origin`, so a PR cannot opt itself out. A project whose AGENTS.md says that the user merges keeps that rule.
+
+**Limits.** This guards against mistakes and is no security boundary: the agents run as your user with your `gh` or `glab` login, so one that ignores its instructions could merge a PR itself. For a real boundary, use branch protection on GitHub, or protected branches and required approvals on GitLab. [crew](#crew) stays until a restart with a worker in the middle of an edit and a GitLab change have been tested with a captain.
 
 ## crew
 

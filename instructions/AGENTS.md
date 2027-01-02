@@ -23,12 +23,22 @@
 - In Claude Code or Codex, read the `multi-llm-default` skill before such a task and follow it. Workers do the work unless the change is tiny, and a model from another family reviews the change before you report it done, unless the launch plan says it needs no review. Skipping a review the plan requires needs the user's approval.
 - In any other harness, never start other models yourself. Settle open decisions that change what gets built with the skill `grilling`; when the work is too big or vague for one change, stop and suggest `/wayfinder`, `/to-spec` or `/to-tickets`, which only the user can start. For a bug, prove the cause with the skill `diagnosing-bugs` before you fix it, and rerun the original reproduction after; if it does not reproduce, make no guessed fix and ask (on a ticket with nobody there, label it `needs-info`). If a skill is missing, show the user `npx skills add mattpocock/skills --skill <name> --global`. Before editing, write a short file outside the repository with the user's request, verbatim, and what must be true when the change is done (with a ticket, its full text; for a bug, also its reproduction and cause), without secrets. When the change is ready and its checks pass, run `~/.agents/skills/multi-llm-default/scripts/review-change --author-model <your exact model id> --spec <that file>`, fix what it finds, prove or report as open what it could not verify, and include its result in your report. If it exits 3, show the user its message and ask.
 
+## Captain threads
+
+Only for a T3 Code captain, a thread that talks and delegates and has no shell:
+
+- Start one worktree child thread per change. Pass the user's request on verbatim, and tell the child that it is the Orchestrator of a captain-run change and may start workers.
+- Never answer a launch-plan or merge question for the user, also not through a tool that answers pending requests.
+
 ## Delivery
 
 - Each project names its gate, the one command that says a change is done, in its AGENTS.md. While iterating, run its fast part and the tests of the area you touched. Run the full gate once at the end, on the branch rebased onto the current remote default branch, and open a PR only after it passes. CI does not replace that run.
 - A failing test stays failing: never skip or xfail it to get green. Fix it, or link the known bug from the test.
 - When a change of any kind is done (gate passed, and the cross-family review through if it needs one), deliver it without asking: branch off the default branch if you are on it, commit with no agent co-author trailer, push, open a PR, and babysit it. Fix failing CI and straightforward review comments until checks are green and the PR is mergeable; ask the user only about comments that need a decision.
-- Then merge it, unless the project's AGENTS.md says the user merges. Check the checks yourself first: GitHub may not enforce them on the user's repos.
+- Then get it merged, by the first rule that fits:
+  1. The project's AGENTS.md says the user merges: tell the user that the PR is ready.
+  2. The change is captain-run: merge it only through the `multi-llm-default` skill's `merge-change`, after the user's approval unless the project opted out.
+  3. Otherwise: merge it yourself. Check the checks first: GitHub may not enforce them on the user's repos.
 - In a GitLab repo the same rules apply: a PR is a merge request, its checks are the pipeline, and the tool is `glab`. If GitLab requires a person's approval, stop there, tell the user, and never work around it: do not approve it yourself, change approval rules, or push to the protected branch.
 
 ## Secrets

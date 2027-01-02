@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+"""Merge one captain-run change: exactly the given commit, and only when its checks, review and approval are in order.
+
+Usage: merge-change --pr URL --commit FULL_SHA [--question FILE] [--thread ID]
+
+Run it in the checkout of the change. --question is a file with the exact text of the merge question, whose last line
+is "Merge URL at commit FULL_SHA?". --thread is the T3 thread in which the user answered it (default:
+$T3CODE_THREAD_ID). Only a project that opted out of the question needs neither. A URL that ends in /pull/N is a pull
+request on GitHub, read and merged through gh; one that ends in /-/merge_requests/N is a merge request on GitLab,
+through glab.
+
+It merges only when all of this holds, looked at in this order. The state, the checks and the review are
+looked at once more before the approval, which is read last, right before the merge:
+  state     the PR is open, its head is the commit, it is no draft and has no conflicts, and the forge names no blocker
+  checks    there is at least one check, and every check, optional ones too, passes or is skipped
+  origin    the remote `origin` of this checkout is the PR's repository
+  review    only documentation changed since the last review that review-change planned in this checkout and whose
+            report was saved as reviewed.md; without any review, the whole PR changes only documentation
+  approval  the newest message that T3 recorded from the user's own web or mobile app and that holds the question's
+            last line is exactly the whole question, a newline and "Merge", or AGENTS.md on origin's default branch
+            has the line "Captain-run changes merge without asking the user."
+Documentation is README.md, GLOSSARY.md and CHANGELOG.md in any folder, and .md files under docs/adr/ and
+docs/research/. No option skips a rule. It is safe to run again after a cut-off.
+
+Exit codes:
+  0  merged, or it was already merged at this commit
+  2  usage error, or a command failed or its output could not be read; when that was the merge call, the PR may still
+     be merged, and the reason says so
+  3  refused: nothing was merged
+  4  the forge accepted the merge, now or in an earlier run, but has not finished it
+Every exit other than 0 prints the reason on stderr.
+
+While the forge still computes whether the PR can be merged, it looks again, 20 times at most, every
+$MERGE_CHANGE_LOOK_MS milliseconds (default 3000).
+
+The rules for the state, the checks and the merge come from workflows/crew.ts (verdictOf, FINE, github, gitlab,
+blockerOf, jobBucket, mergePr, visit). T3 loads that file alone, so the two cannot share code: when a rule changes in
+one, look at the other.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from collections import namedtuple
+from pathlib import Path
+from urllib.parse import quote, urlsplit
+
+READ_TIMEOUT = 60
+MERGE_TIMEOUT = 15 * 60
+MAX_LOOKS = 20
+OPT_OUT = "Captain-run changes merge without asking the user."
+SHA = re.compile(r"[0-9a-f]{40}")
+HOST = r"https?://(?P<host>[A-Za-z0-9][A-Za-z0-9.:-]*)/"
+GITHUB_URL = re.compile(HOST + r"(?P<path>[\w.-]+/[\w.-]+)/pull/(?P<number>[0-9]+)")
+GITLAB_URL = re.compile(HOST + r"(?P<path>[\w.-]+(?:/[\w.-]+)+)/-/merge_requests/(?P<number>[0-9]+)")
+
+Ran = namedtuple("Ran", "code out err")
+# state: OPEN, MERGED, CLOSED, or LOCKED while the forge merges. moving: the forge still computes the rest.
+# problem: why it cannot be merged as it is, "" when nothing stands in the way.
+View = namedtuple("View", "state head moving problem")
+Check = namedtuple("Check", "name bucket")
+# method: gh's flag. squash: GitLab's setting.
+Repository = namedtuple("Repository", "default_branch method squash", defaults=("", False))
+
+
+class Stop(Exception):
+    """The reason to end without a merge, and the exit code."""
+
+    def __init__(self, code, reason):
+        super().__init__(reason)
+        self.code = code
+
+
+def failed(reason):
+    return Stop(2, reason)
+
+
+def refused(reason):
+    return Stop(3, reason)
+
+
+# Commands and their output
+
+def run(argv, timeout=READ_TIMEOUT, **env):
+    """Run a command that never asks anything. A failing exit code and a timeout are results, a missing tool is not."""
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1", **env}
+    try:
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              encoding="utf-8", errors="surrogateescape", timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return Ran(124, "", f"no answer after {timeout} seconds")
+    except OSError as e:
+        raise failed(f"cannot run {argv[0]}: {e.strerror or e}") from None
+    return Ran(done.returncode, done.stdout, done.stderr)
+
+
+def message(ran):
+    """What a command said, on one line. glab prints GitLab's own message on stdout and the HTTP status on stderr."""
+    return " ".join(f"{ran.out} {ran.err}".split())[-2000:] or f"exit code {ran.code}"
+
+
+def need(argv, **env):
+    """The output of a command that must succeed."""
+    ran = run(argv, **env)
+    if ran.code != 0:
+        raise failed(f"{' '.join(argv[:3])} failed: {message(ran)}")
+    return ran.out
+
+
+def git(*args):
+    return need(["git", *args]).strip()
+
+
+def parse(text, source):
+    try:
+        return json.loads(text)
+    except ValueError:
+        raise failed(f"{source} did not print valid JSON") from None
+
+
+def fields(data, source, /, **types):
+    """The named fields of a JSON object, each of exactly the given type: anything else is an unexpected answer."""
+    for name, kind in types.items():
+        if not isinstance(data, dict) or type(data.get(name)) is not kind:
+            raise failed(f"{source}: unexpected answer, without a usable {name!r}")
+    return [data[name] for name in types]
+
+
+# The two forges
+
+# GitHub's mergeStateStatus. UNSTABLE only says that an optional check does not pass, which the rule for checks covers.
+GITHUB_CLEAR = ("CLEAN", "HAS_HOOKS", "UNSTABLE")
+GITHUB_PR = ("query($url: URI!) { resource(url: $url) { ... on PullRequest "
+             "{ state headRefOid isDraft mergeable mergeStateStatus isInMergeQueue } } }")
+GITHUB_BLOCKERS = {
+    # Not only an approval: also a required check that has not reported, which `gh pr checks` does not list. On a branch
+    # with a merge queue `gh pr merge` would then turn on auto-merge.
+    "BLOCKED": "GitHub blocks it: a rule of the base branch is not met",
+    "BEHIND": "its branch is behind the base branch, which must be merged in first",
+}
+
+
+class GitHub:
+    name = "GitHub"
+
+    def __init__(self, url, host, path, number):
+        self.url = url
+        self.host = host
+        self.path = path
+
+    def read(self, *args):
+        return need(["gh", *args], GH_HOST=self.host)
+
+    def view(self):
+        # `gh pr view` does not show whether the PR is in the merge queue.
+        source = "gh api graphql"
+        answer = parse(self.read("api", "graphql", "-f", f"query={GITHUB_PR}", "-f", f"url={self.url}"), source)
+        [data] = fields(answer, source, data=dict)
+        [pr] = fields(data, source, resource=dict)
+        state, head, draft, mergeable, status, queued = fields(
+            pr, source, state=str, headRefOid=str, isDraft=bool, mergeable=str, mergeStateStatus=str,
+            isInMergeQueue=bool)
+        if state == "OPEN" and queued:
+            return View("LOCKED", head, False, "")
+        if draft:
+            problem = "it is a draft"
+        elif mergeable == "CONFLICTING":
+            problem = "it has conflicts with its base branch"
+        elif mergeable != "MERGEABLE":
+            problem = f"GitHub does not say that it can be merged ({mergeable})"
+        elif status not in GITHUB_CLEAR:
+            problem = GITHUB_BLOCKERS.get(status) or f"GitHub does not say that no rule blocks it ({status})"
+        else:
+            problem = ""
+        return View(state, head, state == "OPEN" and "UNKNOWN" in (mergeable, status), problem)
+
+    def checks(self, commit):
+        source = "gh pr checks"
+        ran = run(["gh", "pr", "checks", self.url, "--json", "name,bucket"], GH_HOST=self.host)
+        if ran.code != 0 and "no checks reported" in ran.err:
+            return []
+        if ran.code != 0:
+            raise failed(f"{source} failed: {message(ran)}")
+        listed = parse(ran.out, source)
+        if not isinstance(listed, list):
+            raise failed(f"{source}: unexpected answer, not a list")
+        return [Check(*fields(check, source, name=str, bucket=str)) for check in listed]
+
+    def repository(self):
+        source = "gh repo view"
+        seen = parse(self.read("repo", "view", self.path, "--json",
+                               "defaultBranchRef,squashMergeAllowed,mergeCommitAllowed"), source)
+        branch, squash, merge = fields(seen, source, defaultBranchRef=dict, squashMergeAllowed=bool,
+                                       mergeCommitAllowed=bool)
+        [name] = fields(branch, source, name=str)
+        return Repository(name, method="--squash" if squash else "--merge" if merge else "--rebase")
+
+    def merge(self, commit, repository):
+        return run(["gh", "pr", "merge", self.url, repository.method, "--match-head-commit", commit],
+                   timeout=MERGE_TIMEOUT, GH_HOST=self.host)
+
+
+STILL_COMPUTING = ("unchecked", "checking", "preparing", "approvals_syncing")
+BLOCKERS = {
+    "ci_still_running": "its pipeline still runs",
+    "ci_must_pass": "its pipeline must pass",
+    "not_approved": "it needs an approval in GitLab",
+    "discussions_not_resolved": "it has open discussions in GitLab",
+    "draft_status": "it is a draft",
+    "requested_changes": "a reviewer requested changes in GitLab",
+    "conflict": "it has conflicts with its target branch",
+    "need_rebase": "its branch needs a rebase on the current target branch",
+}
+# A job in one of these works or soon will, also in a pipeline that has ended: somebody started it again.
+# A canceling job still runs its after_script.
+ACTIVE_JOBS = ("waiting_for_resource", "waiting_for_callback", "preparing", "pending", "running", "canceling")
+# A job in one of these has not started. A pipeline that has ended, or waits for a person, never starts it by itself.
+WAITING_JOBS = ("created", "scheduled")
+MR_STATES = {"opened": "OPEN", "merged": "MERGED", "closed": "CLOSED", "locked": "LOCKED"}
+PIPELINE_BUCKETS = {"success": "pass", "failed": "fail", "canceled": "cancel", "canceling": "cancel",
+                    "manual": "manual"}
+
+
+def blocker_of(status):
+    if status == "mergeable":
+        return ""
+    if status in STILL_COMPUTING:
+        return f"GitLab has not finished computing whether it can be merged ({status})"
+    return BLOCKERS.get(status) or f'GitLab gives the reason "{status.replace("_", " ")}"'
+
+
+def job_bucket(status, optional, pipeline):
+    """The bucket of one job in a pipeline whose own bucket is `pipeline`."""
+    if status == "success":
+        return "pass"
+    if status == "skipped":
+        return "skipping"
+    if status == "manual":
+        return "skipping" if optional else "manual"
+    if status in ("failed", "canceled"):
+        return "skipping" if optional else "fail" if status == "failed" else "cancel"
+    if status in ACTIVE_JOBS:
+        return "pending"
+    if status in WAITING_JOBS:
+        return "pending" if pipeline == "pending" else "skipping"
+    return f"unknown status {status}"
+
+
+class GitLab:
+    name = "GitLab"
+
+    def __init__(self, url, host, path, number):
+        # Host and project are always named: glab would guess them from the checkout.
+        self.host = host
+        self.path = path
+        self.project = f"projects/{quote(path, safe='')}"
+        self.mr = f"{self.project}/merge_requests/{number}"
+
+    def api(self, *args):
+        return ["glab", "api", "--hostname", self.host, *args]
+
+    def read_mr(self):
+        return parse(need(self.api(self.mr)), "glab api (merge request)")
+
+    def view(self):
+        state, head, draft, conflicts, status = fields(
+            self.read_mr(), "glab api (merge request)", state=str, sha=str, draft=bool, has_conflicts=bool,
+            detailed_merge_status=str)
+        problem = BLOCKERS["draft_status"] if draft else BLOCKERS["conflict"] if conflicts else blocker_of(status)
+        moving = state == "locked" or (state == "opened" and status in STILL_COMPUTING)
+        return View(MR_STATES.get(state) or f"in the unknown state {state!r}", head, moving, problem)
+
+    def checks(self, commit):
+        """The pipeline of the commit and its jobs. A failed child pipeline shows only in the pipeline's own status."""
+        mr = self.read_mr()
+        fields(mr, "glab api (merge request)", sha=str)
+        pipeline = mr.get("head_pipeline")
+        if pipeline is None:
+            return []
+        # The pipeline of a merge request from a fork can belong to the fork.
+        number, owner, sha, status = fields(pipeline, "glab api (pipeline)", id=int, project_id=int, sha=str,
+                                            status=str)
+        # Right after a push GitLab still shows the pipeline of the commit before.
+        if sha != commit:
+            return [Check("pipeline of this commit", "pending")]
+        if status == "skipped":
+            return []
+        own = PIPELINE_BUCKETS.get(status, "pending")
+        # One JSON object per line: plain pages would be several arrays after each other.
+        source = "glab api (jobs)"
+        lines = need(self.api(f"projects/{owner}/pipelines/{number}/jobs?per_page=100", "--paginate",
+                              "--output", "ndjson")).split("\n")
+        jobs = [fields(parse(line, source), source, name=str, status=str, allow_failure=bool)
+                for line in lines if line.strip()]
+        return [Check("pipeline", own), *(Check(name, job_bucket(job, optional, own)) for name, job, optional in jobs)]
+
+    def repository(self):
+        source = "glab api (project)"
+        branch, squash = fields(parse(need(self.api(self.project)), source), source, default_branch=str,
+                                squash_option=str)
+        return Repository(branch, squash=squash in ("always", "default_on"))
+
+    def merge(self, commit, repository):
+        return run(self.api("--method", "PUT", f"{self.mr}/merge", "--raw-field", f"sha={commit}",
+                            "--field", f"squash={'true' if repository.squash else 'false'}"), timeout=MERGE_TIMEOUT)
+
+
+def forge_of(url):
+    for pattern, forge in ((GITLAB_URL, GitLab), (GITHUB_URL, GitHub)):
+        match = pattern.fullmatch(url)
+        if match:
+            return forge(url, **match.groupdict())
+    raise failed(f"--pr {url!r} is not the URL of a GitHub pull request or a GitLab merge request")
+
+
+# The rules. Each returns when it holds and raises Stop when it does not.
+
+def settled_view(forge, pause):
+    """The PR once the forge knows whether it can be merged, or as it is after the last look."""
+    for _ in range(MAX_LOOKS - 1):
+        view = forge.view()
+        if not view.moving:
+            return view
+        time.sleep(pause)
+    return forge.view()
+
+
+def already_merged(view, commit):
+    """Whether the PR is merged at the commit. When it is not, it must be ready to be merged."""
+    if view.state == "MERGED" and view.head == commit:
+        return True
+    if view.state == "LOCKED" and view.head == commit:
+        raise Stop(4, "the PR is being merged at this commit already, run this again later")
+    if view.state != "OPEN":
+        raise refused(f"the PR is not open: it is {view.state.lower()} at commit {view.head}")
+    if view.head != commit:
+        raise refused(f"the head of the PR is {view.head}, not the commit {commit}")
+    if view.problem:
+        raise refused(f"the PR cannot be merged: {view.problem}")
+    return False
+
+
+def check_checks(checks):
+    if not checks:
+        raise refused("the PR has no checks")
+    open_checks = [f"{check.name} ({check.bucket})" for check in checks
+                   if check.bucket not in ("pass", "skipping")]
+    if open_checks:
+        raise refused(f"these checks do not pass: {', '.join(open_checks)}")
+
+
+def repository_of(url):
+    """(host, path) of a remote's URL (https, ssh:// or git@host:path) in lower case, without the port and ".git"."""
+    scp = re.fullmatch(r"(?:[^@/:]+@)?([^@/:]+):(?!//)(.+)", url)
+    try:
+        host, path = scp.groups() if scp else (urlsplit(url).hostname or "", urlsplit(url).path)
+    except ValueError:
+        return "", ""
+    host, path = host.lower(), path.strip("/").lower()
+    # GitHub's own address for ssh over the https port.
+    return "github.com" if host == "ssh.github.com" else host, path[:-len(".git")] if path.endswith(".git") else path
+
+
+def check_origin(forge):
+    # The URL as configured: url.<base>.insteadOf is the user's own rule for how to reach that repository.
+    # git fetches from the first one.
+    urls = run(["git", "config", "--get-all", "remote.origin.url"]).out.splitlines()
+    if not urls or repository_of(urls[0]) != repository_of(f"https://{forge.host}/{forge.path}"):
+        raise refused(f"the remote origin of this checkout is not the PR's repository {forge.host}/{forge.path}")
+
+
+def fetch(commit):
+    """Get a commit of origin that this checkout may lack."""
+    if run(["git", "cat-file", "-e", f"{commit}^{{commit}}"]).code != 0:
+        git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin", commit)
+
+
+def tip_of(branch):
+    """The commit that a branch has on origin now. Not read from FETCH_HEAD, which another fetch could replace."""
+    ref = f"refs/heads/{branch}"
+    tips = [line.split("\t")[0] for line in git("ls-remote", "origin", ref).splitlines() if line.endswith(f"\t{ref}")]
+    if len(tips) != 1 or not SHA.fullmatch(tips[0]):
+        raise failed(f"origin does not show the branch {branch}")
+    fetch(tips[0])
+    return tips[0]
+
+
+def last_review():
+    """(folder name, tree) of the newest finished review in this checkout, or None."""
+    reviews = []
+    for folder in Path(git("rev-parse", "--absolute-git-dir"), "multi-llm").glob("review-*"):
+        # review-change names a folder after its start time and process id.
+        name = re.fullmatch(r"review-([0-9]{8}-[0-9]{6})-([0-9]+)", folder.name)
+        try:
+            change = json.loads((folder / "change.json").read_text(encoding="utf-8"))
+            report = (folder / "reviewed.md").read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            continue
+        valid = isinstance(change, dict) and all(SHA.fullmatch(str(change.get(key))) for key in ("head", "tree"))
+        if name and valid and report.strip():
+            reviews.append((name.group(1), int(name.group(2)), folder.name, change["tree"]))
+    return max(reviews)[2:] if reviews else None
+
+
+def is_documentation(path):
+    return (path.split("/")[-1] in ("README.md", "GLOSSARY.md", "CHANGELOG.md")
+            or path.startswith(("docs/adr/", "docs/research/")) and path.endswith(".md"))
+
+
+def code_between(before, after):
+    """The files that differ and are no documentation. A renamed file counts under both names."""
+    changed = need(["git", "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--no-relative",
+                    "--ignore-submodules=none", before, after])
+    return [path for path in changed.split("\0") if path and not is_documentation(path)]
+
+
+def check_review(commit, default_tip):
+    fetch(commit)
+    review = last_review()
+    if review:
+        name, tree = review
+        code = code_between(tree, f"{commit}^{{tree}}")
+        if code:
+            raise refused(f"code changed after the last review ({name}), review it again: {', '.join(code)}")
+    else:
+        code = code_between(git("merge-base", default_tip, commit), commit)
+        if code:
+            raise refused(f"the PR changes code and this checkout has no finished review, review it: {', '.join(code)}")
+
+
+def opted_out(default_tip):
+    """Whether the default branch has the opt-out line. Anything unreadable means that the user is asked."""
+    return any(line in (OPT_OUT, f"- {OPT_OUT}")
+               for line in run(["git", "cat-file", "blob", f"{default_tip}:AGENTS.md"]).out.splitlines())
+
+
+def lines_of(text):
+    return [line.rstrip() for line in text.strip().split("\n")]
+
+
+def read_question(path, last_line):
+    """The lines of the merge question."""
+    if not path:
+        raise failed("no merge question to look for: pass --question with the file that holds its exact text")
+    try:
+        question = lines_of(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise failed(f"--question {path} cannot be read: {e}") from None
+    if question[-1] != last_line:
+        raise failed(f"the last line of the question in {path} is not {last_line!r}")
+    return question
+
+
+def check_approval(url, commit, thread, question_file):
+    last_line = f"Merge {url} at commit {commit}?"
+    question = read_question(question_file, last_line)
+    if not thread:
+        raise failed("no thread to read the approval from: pass --thread or set T3CODE_THREAD_ID")
+    source = "t3 thread show"
+    shown = parse(need(["t3", "thread", "show", "--json", "--messages", "100", thread]), source)
+    [messages] = fields(shown, source, messages=list)
+    answers = []
+    for entry in messages:
+        # Only T3's record of the user's own answer counts. What an agent says or answers never does.
+        if (isinstance(entry, dict) and entry.get("role") == "user" and entry.get("createdBy") == "user"
+                and entry.get("creationSource") in ("web", "mobile")):
+            [text] = fields(entry, source, text=str)
+            if last_line in text:
+                answers.append(text)
+    if not answers:
+        raise refused(f"no approval: T3 has no answer of the user to the question {last_line!r}")
+    # T3 shows an answer as the question, a newline and the answer, like any other message of the user. Comparing the
+    # whole question tells it from a chat message that quotes it.
+    if lines_of(answers[-1]) != [*question, "Merge"]:
+        raise refused(f"no approval: the user's newest message with {last_line!r} is not the whole question "
+                      "answered with 'Merge'")
+
+
+# The merge
+
+def merge_change(forge, url, commit, thread, question_file, pause):
+    merged_before = f"{url} was already merged at commit {commit}"
+    if already_merged(settled_view(forge, pause), commit):
+        return merged_before
+    check_checks(forge.checks(commit))
+    check_origin(forge)
+    check_review(commit, tip_of(forge.repository().default_branch))
+    # A check may have started again, or an approval on the forge may be gone, while the rest was read.
+    if already_merged(settled_view(forge, pause), commit):
+        return merged_before
+    check_checks(forge.checks(commit))
+    # Last, because the looks above can take a minute, in which the user may answer "Hold" and the project may change.
+    repository = forge.repository()
+    default_tip = tip_of(repository.default_branch)
+    check_review(commit, default_tip)
+    if not opted_out(default_tip):
+        check_approval(url, commit, thread, question_file)
+    merge = forge.merge(commit, repository)
+    check_merged(forge, commit, merge, pause)
+    return f"merged {url} at commit {commit}"
+
+
+def check_merged(forge, commit, merge, pause):
+    """Decide from the state after the merge call, also when the call failed."""
+    try:
+        view = settled_view(forge, pause)
+    except Stop as stop:
+        raise failed(f"the merge was sent to {forge.name}, but its result could not be read, run this again: "
+                     f"{stop}") from None
+    if view.state not in ("OPEN", "LOCKED", "MERGED"):
+        raise failed(f"the merge was sent to {forge.name}, but the PR is {view.state.lower()} now, look at it there")
+    if view.head != commit:
+        raise refused(f"the PR is {view.state.lower()} at {view.head}, not at the commit {commit}")
+    if view.state == "MERGED":
+        return
+    if merge.code == 0 or view.state == "LOCKED":
+        raise Stop(4, f"{forge.name} accepted the merge but has not finished it, run this again later")
+    # The error text does not tell reliably whether the forge said no or may still merge.
+    problem = f"{view.problem}: " if view.problem else ""
+    raise failed(f"the merge call failed and the PR is still open, it is not known whether {forge.name} will merge it, "
+                 f"run this again: {problem}{message(merge)}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 allow_abbrev=False)
+    ap.add_argument("--pr", required=True, metavar="URL", help="URL of the pull request or merge request")
+    ap.add_argument("--commit", required=True, metavar="FULL_SHA", help="the commit to merge, 40 hex characters")
+    ap.add_argument("--question", metavar="FILE",
+                    help="file with the exact text of the merge question; needed unless the project opted out")
+    ap.add_argument("--thread", metavar="ID", default=os.environ.get("T3CODE_THREAD_ID"),
+                    help="T3 thread with the user's answer (default: $T3CODE_THREAD_ID)")
+    args = ap.parse_args()
+    commit = args.commit.lower()
+    if not SHA.fullmatch(commit):
+        ap.error("--commit must be a full commit SHA of 40 hex characters")
+    look_ms = os.environ.get("MERGE_CHANGE_LOOK_MS") or "3000"
+    if not re.fullmatch(r"[0-9]+", look_ms):
+        ap.error("MERGE_CHANGE_LOOK_MS must be a whole number of milliseconds")
+    try:
+        print(merge_change(forge_of(args.pr), args.pr, commit, args.thread, args.question,
+                           int(look_ms) / 1000))
+    except Stop as stop:
+        print(f"merge-change: {stop}", file=sys.stderr)
+        return stop.code
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

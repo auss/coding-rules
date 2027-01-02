@@ -31,8 +31,12 @@ An agent CLI the owner talks to directly: Claude Code, Codex, agy, opencode, or 
 _Avoid_: tool, client, agent (when meaning the CLI)
 
 **Orchestrator**:
-The agent that received the owner's request in Claude Code or Codex; it owns the task end to end and assigns work to workers. Agents in other harnesses never orchestrate: they only run the cross-family review of their own change.
+The agent that received the owner's request in Claude Code or Codex, directly or passed on by a captain; it owns the task end to end and assigns work to workers. Agents in other harnesses never orchestrate: they only run the cross-family review of their own change.
 _Avoid_: root, parent, control plane, step orchestrator
+
+**Captain**:
+A T3 Code thread that only talks with the owner and delegates; it has no shell. It passes each request on verbatim to one child thread per change, which is that change's Orchestrator, and never answers a question for the owner.
+_Avoid_: orchestrator (that is the child), home thread, crew
 
 **Worker**:
 A separate model session the orchestrator assigns a bounded piece of work to.
@@ -61,8 +65,12 @@ _Avoid_: provider (when meaning the vendor)
 ## Work
 
 **Code change**:
-A change to anything a machine or an agent executes: source, scripts, tests, configuration, hooks, and instructions an agent follows as steps (skills, AGENTS.md, run books). A change that touches both docs and code is a code change as a whole. ADRs, the glossary, READMEs, and research notes are not code.
+A change to anything a machine or an agent executes: source, scripts, tests, configuration, hooks, and instructions an agent follows as steps (skills, AGENTS.md, run books). A change that touches both docs and code is a code change as a whole. ADRs, the glossary, READMEs, changelogs, and research notes are not code.
 _Avoid_: docs-only change (when it adds a step an agent runs)
+
+**Captain-run change**:
+A change that a captain handed to a child thread, its Orchestrator. It is merged only through `merge-change`: after the owner's own recorded answer "Merge" to the question that names the PR and its commit, or without that question when the project opted out. Where the project says the owner merges, the owner does.
+_Avoid_: captain change, delegated change
 
 **Multi-LLM default**:
 The rule that every change to a repository is planned with Jev, done by workers unless it is tiny, and given a cross-family review unless Jev is confident it needs none, without the owner asking. The rule Jev applies: a code change needs a review unless the edit cannot change behavior; other changes need none. In harnesses that do not orchestrate, every change gets a review and Jev is not asked. Questions and read-only tasks are exempt.

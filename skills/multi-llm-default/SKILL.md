@@ -14,6 +14,8 @@ Plan every change to a repository with `plan-workers`. All but tiny changes are 
 - **Claude Code or Codex** (in a terminal or inside T3 Code): you are the **orchestrator**. Follow the stages.
 - **Any other harness** (agy, opencode, pi, cursor): the stages are not for you. Never plan or start workers. Do the task yourself and follow the Multi-LLM default section of your global instructions, which ends every change with `review-change`. Its options and exit codes are under "Run the review"; leave out `--plan-only`.
 
+A change is **captain-run** when a T3 Code captain started your thread and told you that you are the Orchestrator of a captain-run change. You may then start workers, although your thread is a child. Ask the owner every question yourself, in your own thread. The stage `deliver` says how such a change is merged.
+
 ## How to follow the stages
 
 The stages are at the end of this file. Each names who runs it, its gates, and what comes next. When a stage is done, take the first entry under "Next" that fits.
@@ -47,12 +49,12 @@ Run from the repository:
 - When every reviewer family wrote part of the change, a fresh model from the family that wrote the smaller share reviews instead, and the output says so. Name that author with `--minor-author <model>` (one of the `--author-model` values); you know who wrote what, git does not. Without it, your own model (the first `--author-model`) counts as the minor author, so your family reviews. If your family has no reviewer, another author family is used, and the output says why.
 - When the machine's vendor list or the project override allows only one model family and it wrote part of the change, a model of that family reviews: one that is not an author model or, when there is none or none passes the capacity check, a fresh session of an author model. The output says which. That is weaker than a cross-family review.
 - It plans that reviewer, writes the brief from the diff, runs the reviewer, and prints its report. A lone reviewer needs no approval.
-- For committed work, add `--base <ref>`, for example the branch point.
+- For committed work, which the stages always review, add `--base <ref>`, for example the remote default branch.
 - Exit 3 means the owner must decide (no reviewer left at all, or the reviewer's quota fails the capacity check): show the owner its message and ask. This is the gate `reviewer_choice`.
 - Exit 4 means the reviewer's login was refused. Then, and when the reviewer's login runs out, exclude that login and rerun, by the same rules as in "Start a worker".
 - Exit 2 names what is wrong: an argument, the spec file, the missing skill, or a project or machine file. If it asks for `--author-family`, pass `--author-family <model>=<family>` for each unlisted author model, using the family name the message lists.
-- **Inside T3 Code**, add `--plan-only`. It prints JSON with the reviewer's model and effort and a brief file. Start the reviewer with T3's delegation tool on that model and effort (and `t3Instance`, when given), with the brief file's content as the task, so the owner sees it as a child thread.
-- Fix the findings. Run `review-change` again when a fix is substantial.
+- **Inside T3 Code**, add `--plan-only`. It prints JSON with the reviewer's model and effort and a brief file. Start the reviewer with T3's delegation tool on that model and effort (and `t3Instance`, when given), with the brief file's content as the task, so the owner sees it as a child thread. When the reviewer has finished, save its report, verbatim, as the file that `saveReportAs` names. Without that file the review does not count for `merge-change`.
+- Fix the findings. The stage `check` says when to run the gate and `review-change` again, and when to stop.
 
 ## Report
 
@@ -240,14 +242,23 @@ Run by: you
 Integrate the work, verify it, and fix what is wrong, review findings included. Go on when the change is ready and its checks pass.
 
 - For a bug, rerun the original reproduction from the Spec and confirm the expected result. Remove temporary debug output.
+- Before a review starts, commit the change on its own branch, rebase it on the current remote default branch, and run the project's full gate on that commit. Start the review only when the gate passed.
+- After any later code change (the glossary's **Code change**), however small, run the gate again and have the change reviewed again. That includes a fix for a review finding, a fix for CI, and a rebase that brings in code.
+- Make at most two rounds of review fixes. When the review after the second round still needs a code change, stop at the gate `fix_rounds`.
 - The review also lists the requirements it could not verify. Prove each one yourself, for example by running the change or checking the machine, or report it as open.
 - Skip the stage `review` only when the plan says `review: none`, or the owner approved skipping it.
 - If work planned with `review: none` grows to touch code (the glossary's **Code change**), review it anyway and say so in your report.
 
+**Gate `fix_rounds`** opens when: The review after the second round of review fixes still needs a code change.
+- Do: Show the owner the open findings and what the two rounds changed, and ask how to go on.
+- Answers: one more round of fixes, deliver with the findings reported as open, or stop.
+
 Next:
-- `review`: The change needs a review and has not had one, or a fix since the last review was substantial.
+- `end` (finished): fix_rounds is stop.
+- `deliver`: fix_rounds is deliver with the findings reported as open.
+- `review`: The change needs a review and has not had one, or code changed since the last review.
 - `review`: The change was planned without a review, grew to touch code, and has not had a review.
-- `deliver`: No review is needed, or its findings are fixed, no fix was substantial, and each requirement it could not verify is proven or reported as open.
+- `deliver`: No review is needed, or its findings are settled, no code changed since the last review, and each requirement it could not verify is proven or reported as open.
 
 ## Stage: review
 
@@ -273,10 +284,40 @@ Report, open the PR, and see it merged.
 
 Run by: you
 
-Follow the Delivery section of your global instructions.
+Follow the Delivery section of your global instructions. A later code change, also one for CI or a PR comment, goes back to the stage `check`.
+
+### Merge a captain-run change
+
+Merge a captain-run change only with `merge-change`: never with `gh`, `glab`, a T3 tool, or auto-merge. When the project's AGENTS.md says the owner merges, the gate `owner_merge` applies instead.
+
+1. Wait until the PR is green and mergeable.
+2. Ask the merge question, at the gate `captain_merge`. When AGENTS.md on the default branch has the line `Captain-run changes merge without asking the user.`, ask nothing and go on with step 3.
+   - Use the blocking question tool, with this as the only question in the dialog.
+   - The question stands alone, because the owner may see nothing else. It lists the review findings with how each was settled, and every commit made after the last review, or says that there are none.
+   - Write its text to a file outside the repository first, and ask exactly that text: `merge-change` compares the two.
+   - Its last line is exactly `Merge <PR URL> at commit <full sha>?`, with the full 40-character SHA of the PR's head.
+   - The options are `Merge` first, then `Hold`, with exactly these labels.
+3. Run this in the checkout of the change, with the same URL and SHA as in the question. Leave out `--question` only when the project opted out:
+
+   ```sh
+   "$SKILL_DIR/scripts/merge-change" --pr <PR URL> --commit <full sha> --question <file>
+   ```
+
+   - Exit 0: it is merged.
+   - Exit 2: a command failed or an argument is wrong. Fix the cause and run it again.
+   - Exit 3: refused, and the message names the reason. Settle that reason, never work around it. When the PR's head changed, ask the merge question again.
+   - Exit 4: the forge has accepted the merge but not finished it. Run it again later.
+
+`merge-change` refuses code that has no review. When the owner decided that a code change goes without one, tell them to merge it on the forge.
 
 **Gate `owner_merge`** opens when: The project's AGENTS.md says the owner merges.
 - Do: Tell the owner that the PR is ready to merge.
 - Answers: merged, or what to change first.
 
-Next: `end` (finished)
+**Gate `captain_merge`** opens when: The change is captain-run, its PR is green and mergeable, and the project neither opted out of the question nor says that the owner merges.
+- Do: Ask the merge question as described above.
+- Answers: Merge, Hold, or what to change first.
+
+Next:
+- `check`: Code must change, or changed since the last review.
+- `end` (finished): The PR is merged, or the owner left it open.

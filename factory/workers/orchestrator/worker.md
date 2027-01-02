@@ -17,6 +17,8 @@ Plan every change to a repository with `plan-workers`. All but tiny changes are 
 - **Claude Code or Codex** (in a terminal or inside T3 Code): you are the **orchestrator**. Follow the stages.
 - **Any other harness** (agy, opencode, pi, cursor): the stages are not for you. Never plan or start workers. Do the task yourself and follow the Multi-LLM default section of your global instructions, which ends every change with `review-change`. Its options and exit codes are under "Run the review"; leave out `--plan-only`.
 
+A change is **captain-run** when a T3 Code captain started your thread and told you that you are the Orchestrator of a captain-run change. You may then start workers, although your thread is a child. Ask the owner every question yourself, in your own thread. The stage `deliver` says how such a change is merged.
+
 ## How to follow the stages
 
 The stages are at the end of this file. Each names who runs it, its gates, and what comes next. When a stage is done, take the first entry under "Next" that fits.
@@ -50,12 +52,12 @@ Run from the repository:
 - When every reviewer family wrote part of the change, a fresh model from the family that wrote the smaller share reviews instead, and the output says so. Name that author with `--minor-author <model>` (one of the `--author-model` values); you know who wrote what, git does not. Without it, your own model (the first `--author-model`) counts as the minor author, so your family reviews. If your family has no reviewer, another author family is used, and the output says why.
 - When the machine's vendor list or the project override allows only one model family and it wrote part of the change, a model of that family reviews: one that is not an author model or, when there is none or none passes the capacity check, a fresh session of an author model. The output says which. That is weaker than a cross-family review.
 - It plans that reviewer, writes the brief from the diff, runs the reviewer, and prints its report. A lone reviewer needs no approval.
-- For committed work, add `--base <ref>`, for example the branch point.
+- For committed work, which the stages always review, add `--base <ref>`, for example the remote default branch.
 - Exit 3 means the owner must decide (no reviewer left at all, or the reviewer's quota fails the capacity check): show the owner its message and ask. This is the gate `reviewer_choice`.
 - Exit 4 means the reviewer's login was refused. Then, and when the reviewer's login runs out, exclude that login and rerun, by the same rules as in "Start a worker".
 - Exit 2 names what is wrong: an argument, the spec file, the missing skill, or a project or machine file. If it asks for `--author-family`, pass `--author-family <model>=<family>` for each unlisted author model, using the family name the message lists.
-- **Inside T3 Code**, add `--plan-only`. It prints JSON with the reviewer's model and effort and a brief file. Start the reviewer with T3's delegation tool on that model and effort (and `t3Instance`, when given), with the brief file's content as the task, so the owner sees it as a child thread.
-- Fix the findings. Run `review-change` again when a fix is substantial.
+- **Inside T3 Code**, add `--plan-only`. It prints JSON with the reviewer's model and effort and a brief file. Start the reviewer with T3's delegation tool on that model and effort (and `t3Instance`, when given), with the brief file's content as the task, so the owner sees it as a child thread. When the reviewer has finished, save its report, verbatim, as the file that `saveReportAs` names. Without that file the review does not count for `merge-change`.
+- Fix the findings. The stage `check` says when to run the gate and `review-change` again, and when to stop.
 
 ## Report
 
