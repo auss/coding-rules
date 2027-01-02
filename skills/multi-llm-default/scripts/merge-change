@@ -23,7 +23,8 @@ docs/research/. No option skips a rule. It is safe to run again after a cut-off.
 
 Exit codes:
   0  merged, or it was already merged at this commit
-  2  usage error, or a command failed or its output could not be read
+  2  usage error, or a command failed or its output could not be read; after a failed merge call the PR may still be
+     merged, and the reason then says so
   3  refused, by a rule above or by the forge: nothing was merged
   4  the forge accepted the merge, now or in an earlier run, but has not finished it
 Every exit other than 0 prints the reason on stderr.
@@ -48,6 +49,9 @@ from urllib.parse import quote, urlsplit
 
 READ_TIMEOUT = 60
 MERGE_TIMEOUT = 15 * 60
+# A failed merge call in which the forge, or gh itself before the call, clearly said no. After any other failure, such as
+# a lost connection, the forge may still merge.
+SAID_NO = re.compile(r"HTTP 4(?!08)\d\d|GraphQL: (?!Something went wrong)|is not mergeable")
 MAX_LOOKS = 20
 OPT_OUT = "Captain-run changes merge without asking the user."
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -56,7 +60,7 @@ GITHUB_URL = re.compile(HOST + r"(?P<path>[\w.-]+/[\w.-]+)/pull/(?P<number>[0-9]
 GITLAB_URL = re.compile(HOST + r"(?P<path>[\w.-]+(?:/[\w.-]+)+)/-/merge_requests/(?P<number>[0-9]+)")
 
 Ran = namedtuple("Ran", "code out err")
-# state: OPEN, MERGED, CLOSED, or LOCKED while GitLab merges. moving: the forge still computes the rest.
+# state: OPEN, MERGED, CLOSED, or LOCKED while the forge merges. moving: the forge still computes the rest.
 # problem: why it cannot be merged as it is, "" when nothing stands in the way.
 View = namedtuple("View", "state head moving problem")
 Check = namedtuple("Check", "name bucket")
@@ -119,7 +123,7 @@ def parse(text, source):
         raise failed(f"{source} did not print valid JSON") from None
 
 
-def fields(data, source, **types):
+def fields(data, source, /, **types):
     """The named fields of a JSON object, each of exactly the given type: anything else is an unexpected answer."""
     for name, kind in types.items():
         if not isinstance(data, dict) or type(data.get(name)) is not kind:
@@ -131,6 +135,8 @@ def fields(data, source, **types):
 
 # GitHub's mergeStateStatus. UNSTABLE only says that an optional check does not pass, which the rule for checks covers.
 GITHUB_CLEAR = ("CLEAN", "HAS_HOOKS", "UNSTABLE")
+GITHUB_PR = ("query($url: URI!) { resource(url: $url) { ... on PullRequest "
+             "{ state headRefOid isDraft mergeable mergeStateStatus isInMergeQueue } } }")
 GITHUB_BLOCKERS = {
     # Not only an approval: also a required check that has not reported, which `gh pr checks` does not list. On a branch
     # with a merge queue `gh pr merge` would then turn on auto-merge.
@@ -151,10 +157,16 @@ class GitHub:
         return need(["gh", *args], GH_HOST=self.host)
 
     def view(self):
-        source = "gh pr view"
-        pr = parse(self.read("pr", "view", self.url, "--json", "state,headRefOid,isDraft,mergeable,mergeStateStatus"), source)
-        state, head, draft, mergeable, status = fields(pr, source, state=str, headRefOid=str, isDraft=bool,
-                                                       mergeable=str, mergeStateStatus=str)
+        # `gh pr view` does not show whether the PR is in the merge queue.
+        source = "gh api graphql"
+        answer = parse(self.read("api", "graphql", "-f", f"query={GITHUB_PR}", "-f", f"url={self.url}"), source)
+        [data] = fields(answer, source, data=dict)
+        [pr] = fields(data, source, resource=dict)
+        state, head, draft, mergeable, status, queued = fields(
+            pr, source, state=str, headRefOid=str, isDraft=bool, mergeable=str, mergeStateStatus=str,
+            isInMergeQueue=bool)
+        if state == "OPEN" and queued:
+            return View("LOCKED", head, False, "")
         if draft:
             problem = "it is a draft"
         elif mergeable == "CONFLICTING":
@@ -506,6 +518,8 @@ def check_merged(forge, commit, merge, pause):
         return
     if merge.code == 0 or view.state == "LOCKED":
         raise Stop(4, f"{forge.name} accepted the merge but has not finished it, run this again later")
+    if not SAID_NO.search(message(merge)):
+        raise failed(f"it is not known whether {forge.name} accepted the merge, run this again: {message(merge)}")
     problem = f"{view.problem}: " if view.problem else ""
     raise refused(f"{forge.name} did not merge the PR: {problem}{message(merge)}")
 

@@ -18,8 +18,10 @@ OPT_OUT_LINE = "Captain-run changes merge without asking the user."
 FAKE_GH_SCRIPT = r"""#!{python}
 import json
 import os
+import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 STATE_FILE = Path(os.environ["GH_STATE_FILE"])
@@ -32,6 +34,7 @@ PR_VIEW_FIELDS = {
     "isDraft",
     "mergeable",
     "mergeStateStatus",
+    "isInMergeQueue",
     "url",
     "number",
 }
@@ -91,32 +94,21 @@ def main():
         print("{not valid json")
         return 0
 
-    if cmd == "pr view":
-        fields_raw = None
-        positional = []
-        i = 0
-        while i < len(rest):
-            tok = rest[i]
-            if tok == "--json":
-                if i + 1 >= len(rest):
-                    return fail(argv, "fake gh: --json requires a value")
-                fields_raw = rest[i + 1]
-                i += 2
-            elif tok.startswith("--json="):
-                fields_raw = tok.split("=", 1)[1]
-                i += 1
-            elif tok.startswith("-"):
-                return fail(argv, f"fake gh: unsupported flag for pr view: {tok}")
-            else:
-                positional.append(tok)
-                i += 1
-        if len(positional) != 1 or fields_raw is None:
-            return fail(argv, f"fake gh: pr view expects URL and --json FIELDS, got {rest}")
-        try:
-            fields = parse_json_fields(fields_raw, PR_VIEW_FIELDS)
-        except ValueError as exc:
-            return fail(argv, str(exc))
-        url = positional[0]
+    if cmd == "api graphql":
+        args = {}
+        for flag, value in zip(rest[::2], rest[1::2]):
+            if flag != "-f" or "=" not in value:
+                return fail(argv, f"fake gh: api graphql expects only -f NAME=VALUE, got {rest}")
+            name, text = value.split("=", 1)
+            args[name] = text
+        if set(args) != {"query", "url"} or len(rest) != 4:
+            return fail(argv, f"fake gh: api graphql expects a query and a url, got {rest}")
+        shape = re.fullmatch(r"query\(\$url: ?URI!\) ?\{ ?resource\(url: ?\$url\) ?\{ ?\.\.\. on PullRequest ?"
+                             r"\{([\w ]+)\} ?\} ?\}", args["query"])
+        fields = shape.group(1).split() if shape else []
+        if not fields or not set(fields) <= PR_VIEW_FIELDS:
+            return fail(argv, f"fake gh: unsupported query {args['query']!r}")
+        url = args["url"]
         if state.get("expected_pr_url") and url != state["expected_pr_url"]:
             return fail(argv, f"fake gh: unexpected PR URL {url!r}")
         seq = state.get("pr_views")
@@ -131,7 +123,8 @@ def main():
         else:
             pr = state["pr"]
         log_call({"argv": argv, "cmd": cmd, "url": url, "fields": fields})
-        print(json.dumps({k: pr[k] for k in fields}))
+        pr = {"isInMergeQueue": False, **pr}
+        print(json.dumps({"data": {"resource": {k: pr[k] for k in fields}}}))
         return 0
 
     if cmd == "pr checks":
@@ -252,6 +245,15 @@ def main():
             state["pr"]["state"] = "MERGED"
             save_state(state)
             print(f"Merged pull request {url}")
+            return 0
+        if behavior == "hang":
+            time.sleep(30)
+        if behavior.startswith("says "):
+            print(behavior[len("says "):], file=sys.stderr)
+            return 1
+        if behavior == "merge queue":
+            state["pr"]["isInMergeQueue"] = True
+            save_state(state)
             return 0
         if behavior == "queued":
             print(f"Accepted merge for {url}")
@@ -575,6 +577,8 @@ def main():
             state["mr"]["state"] = "merged"
             save_state(state)
             return http_error(405, "Method Not Allowed", {"message": "Already merged"})
+        if behavior == "bad gateway":
+            return http_error(502, "Bad Gateway", {"message": "502 Bad Gateway"})
         if behavior == "fail_open":
             return http_error(422, "Unprocessable Entity", {"message": "Merge request cannot be merged"})
         return http_error(500, "Internal Server Error", {"message": f"unknown behavior {behavior}"})
@@ -1041,8 +1045,9 @@ class MergeChangeTestBase(unittest.TestCase):
         env_overrides=None,
         bin_dir=None,
         cwd=None,
+        script=SCRIPT,
     ):
-        argv = [sys.executable, str(SCRIPT)]
+        argv = [sys.executable, str(script)]
         if pr is ...:
             pr = self.pr_url
         if pr is not None:
@@ -1167,7 +1172,7 @@ class MergeChangeUsageAndToolErrorsTest(MergeChangeTestBase):
         self.assert_error_exit_2(res, "t3")
 
     def test_failing_gh_exits_2(self):
-        self._configure_gh(fail_on="pr view")
+        self._configure_gh(fail_on="api graphql")
         self.assert_error_exit_2(self.run_merge(), "gh")
 
     def test_failing_glab_exits_2(self):
@@ -1180,7 +1185,7 @@ class MergeChangeUsageAndToolErrorsTest(MergeChangeTestBase):
         self.assert_error_exit_2(self.run_merge(), "t3")
 
     def test_unreadable_json_from_gh_exits_2(self):
-        self._configure_gh(bad_json_on="pr view")
+        self._configure_gh(bad_json_on="api graphql")
         self.assert_error_exit_2(self.run_merge(), "json", "gh")
 
     def test_unreadable_json_from_glab_exits_2(self):
@@ -1257,6 +1262,32 @@ class MergeChangeGitHubTest(MergeChangeTestBase):
         self.assertEqual(res.returncode, 3, res.stderr)
         self.assertTrue(res.stderr.strip())
         self.assertEqual(len(self.gh_merge_calls()), 1)
+
+    def test_github_run_again_while_the_pr_is_in_the_merge_queue_exits_4(self):
+        self._configure_gh(merge_behavior="merge queue")
+        for _ in range(2):
+            res = self.run_merge()
+            self.assertEqual(res.returncode, 4, res.stderr)
+        self.assertEqual(len(self.gh_merge_calls()), 1)
+
+    def test_github_merge_call_without_a_clear_refusal_exits_2(self):
+        for said in ("error connecting to api.github.com", "HTTP 502: Bad Gateway (https://api.github.com/graphql)",
+                     "GraphQL: Something went wrong while executing your query on 2027-01-02.", ""):
+            with self.subTest(said=said):
+                self._configure_gh(merge_behavior=f"says {said}")
+                res = self.run_merge()
+                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertIn("not known", res.stderr)
+
+    def test_github_merge_call_that_never_answers_exits_2(self):
+        impatient = self.root / "merge-change"
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertEqual(text.count("MERGE_TIMEOUT = 15 * 60\n"), 1)
+        impatient.write_text(text.replace("MERGE_TIMEOUT = 15 * 60\n", "MERGE_TIMEOUT = 1\n"), encoding="utf-8")
+        self._configure_gh(merge_behavior="hang")
+        res = self.run_merge(script=impatient)
+        self.assertEqual(res.returncode, 2, res.stderr)
+        self.assertIn("no answer after 1 seconds", res.stderr)
 
     def test_github_merge_call_fails_but_pr_is_merged_exits_0(self):
         self._configure_gh(merge_behavior="fail_merged")
@@ -1465,6 +1496,12 @@ class MergeChangeGitLabTest(MergeChangeTestBase):
         self.assertEqual(res.returncode, 3, res.stderr)
         self.assertTrue(res.stderr.strip())
         self.assertEqual(len(self.glab_merge_calls()), 1)
+
+    def test_gitlab_merge_call_without_a_clear_refusal_exits_2(self):
+        self._configure_glab(merge_behavior="bad gateway")
+        res = self.run_merge(pr=self.mr_url)
+        self.assertEqual(res.returncode, 2, res.stderr)
+        self.assertIn("not known", res.stderr)
 
     def test_gitlab_merge_call_fails_but_mr_is_merged_exits_0(self):
         self._configure_glab(merge_behavior="fail_merged")
