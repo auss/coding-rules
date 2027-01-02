@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Print a launch plan: which model fills each requested role.
 
-Usage: plan-workers [--author-model M ...] [--minor-author M] [--author-family F] [--task FILE] [--raise-reason TEXT]
-       [--no-tests WHY] [ROLE ...]
+Usage: plan-workers [--author-model M ...] [--minor-author M] [--author-family MODEL=FAMILY ...] [--task FILE]
+       [--raise-reason TEXT] [--no-tests WHY] [ROLE ...]
 Pass --author-model once for every model that wrote part of the change. --minor-author names the
 author of the smaller share and steers the same-family reviewer fallback when no cross-family reviewer
 is left; it may name any --author-model or a writer (implementer-* or test-writer) planned in the same
 run. Without it, the first --author-model counts as that author. Families are looked up from the global role table
 (--roles), so a project override that replaces a role does not make an author unknown, and an author may be of a
-family the machine does not allow; --author-family is only for a single author model the table does not list.
+family the machine does not allow. Pass --author-family MODEL=FAMILY once for each author model the table
+does not list, or lists under several families; a bare FAMILY works only with exactly one --author-model.
 --quota live reads the accounts from --settings (T3's settings file, see accounts.py). A provider with several logins
 is one candidate, the account pool <provider>-pool, whether a login is a T3 instance, the main login, or behind
 CLIProxyAPI (CPA, found from the base address in its CLI's settings; its accounts are in the pool, and only T3 can read
@@ -520,6 +521,26 @@ def fail(message):
     sys.exit(2)
 
 
+def parse_author_families(author_models, values):
+    """Return {author model: family} from the --author-family values, each MODEL=FAMILY, or a bare FAMILY when there
+    is exactly one author. Exits when a value fits no author or an author gets two families."""
+    families = {}
+    for value in values:
+        model, equals, family = value.rpartition("=")
+        if not equals:
+            if len(author_models) != 1:
+                fail(f"--author-family {value} names no model, which works with exactly one --author-model: "
+                     "pass MODEL=FAMILY for each author model the role table does not list")
+            model = author_models[0]
+        elif not model or not family:
+            fail(f"--author-family {value} is incomplete: pass MODEL=FAMILY")
+        elif model not in author_models:
+            fail(f"--author-family {value}: {model} is not one of the --author-model values")
+        if families.setdefault(model, family) != family:
+            fail(f"--author-family gives {model} two families, {families[model]} and {family}: pass one")
+    return families
+
+
 def resolve_author_family(table, model, family):
     """Return the author's family in the global role table's names, so a project override that replaces a role
     does not make an author unknown. Exits when it is unknown, ambiguous, or contradicted."""
@@ -530,8 +551,9 @@ def resolve_author_family(table, model, family):
         if len(listed) == 1:
             return listed[0]
         if listed:
-            fail(f"{model} is listed under several families ({', '.join(listed)}): pass --author-family")
-        fail(f"{model} is not in the role table: pass --author-family, one of {', '.join(known)}")
+            fail(f"{model} is listed under several families ({', '.join(listed)}): "
+                 f"pass --author-family {model}=<family>")
+        fail(f"{model} is not in the role table: pass --author-family {model}=<family>, one of {', '.join(known)}")
     if family not in known:
         fail(f"unknown --author-family {family}: use the role table's name, one of {', '.join(known)}")
     if listed and family not in listed:
@@ -568,7 +590,9 @@ def main(argv=None):
     ap.add_argument("--project", default=os.getcwd())
     ap.add_argument("--quota", default="live", help="'live' (ask T3, then quota-axi), 'none', or a quota file (see quota.py)")
     ap.add_argument("--author-model", action="append", default=[], help="repeat for every model that wrote the change")
-    ap.add_argument("--author-family", help="only with a single --author-model the role table does not list")
+    ap.add_argument("--author-family", action="append", default=[],
+                    help="MODEL=FAMILY, repeated for every author model the role table does not list or lists under "
+                         "several families; a bare FAMILY only with exactly one --author-model")
     ap.add_argument("--exclude-model", action="append", default=[], help="skip this model, e.g. one that just failed")
     ap.add_argument("--minor-author", help="model taken to have written the smaller share: an --author-model or a writer planned this run; default is the first --author-model")
     ap.add_argument("--settings", default=str(accounts.DEFAULT_SETTINGS), help="T3 settings, read with --quota live")
@@ -617,9 +641,8 @@ def main(argv=None):
         table = {**table, "families": usable}
         source = "this machine's list" + (" and the project override" if project_families else "")
         notes.append(f"families allowed: {', '.join(usable) or 'none'} ({source})")
-    if args.author_family and len(args.author_model) != 1:
-        fail("--author-family works with exactly one --author-model, so no author's model is planned as its reviewer")
-    authors = [{"model": m, "family": resolve_author_family(global_table, m, args.author_family)}
+    explicit_families = parse_author_families(args.author_model, args.author_family)
+    authors = [{"model": m, "family": resolve_author_family(global_table, m, explicit_families.get(m))}
                for m in args.author_model]
     tier_plan = review_plan = tests_plan = None
     review_needed = tests_needed = True

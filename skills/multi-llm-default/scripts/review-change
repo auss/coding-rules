@@ -2,9 +2,11 @@
 """Get a cross-family review of the current change: plan the reviewer, write its brief, run it, print its report.
 
 Usage: review-change --spec FILE --author-model M [--author-model M2 ...] [--minor-author M]
-       [--author-family F] [--base REF] [--plan-only] [--settings PATH]
+       [--author-family MODEL=FAMILY ...] [--base REF] [--plan-only] [--settings PATH]
 
 Pass --author-model once for every model that wrote part of the change: your own and every worker's.
+Pass --author-family MODEL=FAMILY once for each of them that the role table does not list, or lists under several
+families; a bare FAMILY works only with exactly one --author-model (see plan-workers).
 --spec is the file that says what the change must do: UTF-8 text with more than whitespace, read from the
 current directory when its path is relative.
 --minor-author steers same-family reviewer fallback when no cross-family reviewer exists (see plan-workers).
@@ -134,7 +136,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--author-model", action="append", required=True,
                     help="exact model id of an author of the change; repeat for every author")
-    ap.add_argument("--author-family", help="only when plan-workers asks for it")
+    ap.add_argument("--author-family", action="append", default=[],
+                    help="MODEL=FAMILY, repeated for every author model the role table does not list or lists under "
+                         "several families; a bare FAMILY only with exactly one --author-model; forwarded to plan-workers")
     ap.add_argument("--minor-author", help="author that wrote the smaller share; forwarded to plan-workers")
     ap.add_argument("--base", default="HEAD", help="review `git diff --merge-base BASE` (default HEAD: the uncommitted work)")
     ap.add_argument("--spec", required=True,
@@ -189,7 +193,8 @@ def main():
     plan_cmd += ["--settings", args.settings] if args.settings else []
     for name in args.exclude_account:
         plan_cmd += ["--exclude-account", name]
-    plan_cmd += ["--author-family", args.author_family] if args.author_family else []
+    for family in args.author_family:
+        plan_cmd += ["--author-family", family]
     plan_cmd += ["--minor-author", args.minor_author] if args.minor_author else []
     exit_code, stdout, stderr = run_plan(plan_cmd + ["reviewer"])
     if exit_code != 0:
