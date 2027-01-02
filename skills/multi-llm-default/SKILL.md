@@ -54,6 +54,7 @@ Run from the repository:
 - Exit 4 means the reviewer's login was refused. Then, and when the reviewer's login runs out, exclude that login and rerun, by the same rules as in "Start a worker".
 - Exit 2 names what is wrong: an argument, the spec file, the missing skill, or a project or machine file. If it asks for `--author-family`, pass `--author-family <model>=<family>` for each unlisted author model, using the family name the message lists.
 - **Inside T3 Code**, add `--plan-only`. It prints JSON with the reviewer's model and effort and a brief file. Start the reviewer with T3's delegation tool on that model and effort (and `t3Instance`, when given), with the brief file's content as the task, so the owner sees it as a child thread. When the reviewer has finished, save its report, verbatim, as the file that `saveReportAs` names. Without that file the review does not count for `merge-change`.
+- Leave the checkout alone from the moment you run `review-change` until the reviewer has finished: edit no file, and do not commit, rebase, or switch branches. Otherwise the reviewer may read something else than what `merge-change` takes as reviewed.
 - Fix the findings. The stage `check` says when to run the gate and `review-change` again, and when to stop.
 
 ## Report

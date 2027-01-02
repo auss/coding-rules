@@ -1368,6 +1368,44 @@ class MergeChangeGitHubTest(MergeChangeTestBase):
         self.assertEqual(res.returncode, 2, res.stderr)
         self.assertIn("closed", res.stderr)
 
+    def test_github_failed_merge_call_followed_by_a_push_exits_2(self):
+        pr = {"state": "OPEN", "headRefOid": self.commit_sha, "isDraft": False, "mergeable": "MERGEABLE",
+              "mergeStateStatus": "CLEAN"}
+        for name, extra in (("open", {}), ("merge queue", {"isInMergeQueue": True})):
+            with self.subTest(after=name):
+                before = len(self.gh_merge_calls())
+                self._configure_gh(
+                    pr_views=[pr, pr, {**pr, "headRefOid": self.base_sha, **extra}],
+                    merge_behavior="says HTTP 502: Bad Gateway",
+                )
+                res = self.run_merge()
+                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertIn("not known", res.stderr)
+                self.assertIn("502", res.stderr)
+                self.assertEqual(len(self.gh_merge_calls()) - before, 1)
+
+    def test_github_failed_merge_call_followed_by_merged_at_another_commit_exits_3(self):
+        pr = {"state": "OPEN", "headRefOid": self.commit_sha, "isDraft": False, "mergeable": "MERGEABLE",
+              "mergeStateStatus": "CLEAN"}
+        self._configure_gh(
+            pr_views=[pr, pr, {**pr, "state": "MERGED", "headRefOid": self.base_sha}],
+            merge_behavior="fail_open",
+        )
+        res = self.run_merge()
+        self.assertEqual(res.returncode, 3, res.stderr)
+        self.assertIn(self.base_sha, res.stderr)
+
+    def test_github_accepted_merge_call_followed_by_a_push_exits_3(self):
+        pr = {"state": "OPEN", "headRefOid": self.commit_sha, "isDraft": False, "mergeable": "MERGEABLE",
+              "mergeStateStatus": "CLEAN"}
+        self._configure_gh(
+            pr_views=[pr, pr, {**pr, "headRefOid": self.base_sha}],
+            merge_behavior="queued",
+        )
+        res = self.run_merge()
+        self.assertEqual(res.returncode, 3, res.stderr)
+        self.assertIn(self.base_sha, res.stderr)
+
     def test_github_push_before_the_merge_refused(self):
         pr = {"state": "OPEN", "headRefOid": self.commit_sha, "isDraft": False, "mergeable": "MERGEABLE",
               "mergeStateStatus": "CLEAN"}
