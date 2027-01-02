@@ -48,7 +48,13 @@ npx skills add mattpocock/skills --skill diagnosing-bugs --global
 
 Update this repo's files with one command, `git -C ~/coding-rules pull --ff-only`. The clone is only pulled, never edited. Re-run `link-instructions` when a pull adds a skill, and after you sign in to a CLI for the first time: it skips a CLI whose settings folder does not exist yet, and some CLIs create theirs at the first sign-in. The skills from mattpocock/skills do not update by themselves: run `npx skills update code-review grilling diagnosing-bugs -g` on each machine.
 
-A machine that installed this repo before the workflow `crew` and the skill `home-thread` were removed still has their leftovers: a link to `home-thread` in each skill folder, and T3's copy of `crew.ts`. `link-instructions` does not remove the links of a deleted skill, so remove the leftovers once by hand. First check that `t3 workflow list` shows no unfinished run of `crew` or `crew-watch`, because a run replays `~/.t3/workflows/crew.ts` and uses the installed scripts. Then remove the links and the copy:
+A machine that installed this repo before the workflow `crew` and the skill `home-thread` were removed still has their leftovers: a link to `home-thread` in each skill folder, and T3's copy of `crew.ts`. `link-instructions` does not remove the links of a deleted skill, so remove the leftovers once by hand. First check for unfinished runs of `crew` or `crew-watch`, because a run replays `~/.t3/workflows/crew.ts` and uses the installed scripts:
+
+```sh
+for state in running waiting paused; do t3 workflow list --status "$state" --limit 500; done
+```
+
+If it lists one, let it finish or cancel it first. Then remove the links and the copy:
 
 ```sh
 for link in ~/.agents/skills/home-thread ~/.claude/skills/home-thread ~/.gemini/config/skills/home-thread; do
